@@ -5,13 +5,17 @@
 !.cupel/skills/**
 !.cupel/settings.json
 
+!/.githooks/
+!/.githooks/pre-commit
+
 !examples/
 !examples/chat/
 !examples/chat/src/**.rs
 !examples/chat/Cargo.toml
 
 !src/
-!src/**.rs
+!src/http/
+!src/**/*.rs
 
 !.gitignore
 

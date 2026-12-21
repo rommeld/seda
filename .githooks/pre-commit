@@ -1,0 +1,14 @@
+#!/bin/sh
+set -eu
+
+if ! command -v no-new-comments >/dev/null 2>&1; then
+	printf '%s\n' 'Install the no-new-comments checker as described in README.md.' >&2
+	exit 1
+fi
+
+set --
+if [ "${CUPEL_DENY_COMMENTS:-0}" = 1 ]; then
+	set -- --deny-comments
+fi
+no-new-comments --staged --deny-blanket-allows "$@"
+cargo fmt --all --check
