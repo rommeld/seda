@@ -5,18 +5,18 @@
   "model": {
     "default": {
       "provider": "openai-codex",
-      "model": "codex/gpt-6.2-sol",
-      "thinkingLevel": "high"
+      "model": "codex/gpt-6.3-astra",
+      "thinkingLevel": "medium"
     },
     "implement": {
       "provider": "openai-codex",
-      "model": "codex/gpt-6.1-terra",
+      "model": "codex/gpt-6.2-sol",
       "thinkingLevel": "high"
     },
     "think": {
       "provider": "openai-codex",
-      "model": "codex/gpt-6.2-astra",
-      "thinkingLevel": "medium"
+      "model": "codex/gpt-6.3-astra",
+      "thinkingLevel": "xhigh"
     }
   },
   "mcp": ["linear", "entire"]
