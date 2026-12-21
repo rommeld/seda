@@ -9,3 +9,4 @@ workspace = true
 
 [dependencies]
 percent-encoding = "2"
+thiserror.workspace = true

@@ -82,9 +82,10 @@ fn reports_both_registrations_for_each_conflict() {
     builder.route(&room(Method::GET, "/rooms/{id}"), show);
     let third = line!() + 1;
     builder.route(&room(Method::POST, "/rooms/{room}"), show);
-    let errors = builder.build().err().unwrap().0;
-    assert_eq!(errors.len(), 2);
-    for (message, line) in errors.iter().zip([second, third]) {
+    let errors = builder.build().err().unwrap();
+    assert_eq!(errors.0.len(), 2);
+    assert_eq!(errors.to_string(), errors.0.join("\n"));
+    for (message, line) in errors.0.iter().zip([second, third]) {
         for n in [first, line] {
             assert!(message.contains(&format!("manual.rs:{n}:")), "{message}");
         }
@@ -124,5 +125,6 @@ fn invalid_patterns_are_rejected_before_build() {
             "{path}"
         );
     }
-    assert!(Prefix::new("/rooms/{id}").is_err());
+    let error = Prefix::new("/rooms/{id}").err().unwrap();
+    assert_eq!(error.to_string(), "scope prefixes must be literal");
 }

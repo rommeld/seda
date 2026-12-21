@@ -2,7 +2,6 @@ use std::{
     collections::HashMap,
     convert::Infallible,
     error::Error,
-    fmt,
     panic::Location,
     pin::Pin,
     sync::Arc,
@@ -81,16 +80,9 @@ impl<B> Next<B> {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
+#[error("{}", .0.join("\n"))]
 pub struct BuildErrors(pub Vec<String>);
-
-impl fmt::Display for BuildErrors {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0.join("\n"))
-    }
-}
-
-impl Error for BuildErrors {}
 
 pub struct AppBuilder<B = Incoming> {
     routes: Vec<(Pattern, Method, Endpoint<B>)>,
