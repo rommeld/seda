@@ -1,7 +1,8 @@
-use std::io;
+use std::future::ready;
 
+use anyhow::{Context, Result};
 use http::{HeaderValue, Response, StatusCode, header::CONTENT_TYPE};
-use seda::{App, AppBuilder, BuildErrors, route};
+use seda::{App, AppBuilder, route};
 use tokio::net::TcpListener;
 
 #[cfg(test)]
@@ -12,39 +13,36 @@ route!(SHOW, GET, "/rooms/{room}", { room: u64 });
 const ROOMS: [u64; 2] = [42, 43];
 
 #[tokio::main(flavor = "current_thread")]
-async fn main() -> io::Result<()> {
-    let app = chat().map_err(io::Error::other)?;
-    let listener = TcpListener::bind("127.0.0.1:8080").await?;
-    println!(
-        "Chat rooms: http://{}{}",
-        listener.local_addr()?,
-        LIST.href(&ListParams {}).map_err(io::Error::other)?
-    );
+async fn main() -> Result<()> {
+    let app = chat()?;
+    let path = LIST
+        .href(&ListParams {})
+        .context("failed to generate room list URL")?;
+    let address = "127.0.0.1:8080";
+    let listener = TcpListener::bind(address)
+        .await
+        .with_context(|| format!("failed to bind chat server to {address}"))?;
+    println!("Chat rooms: http://{address}{path}");
     let mut interrupt = Ok(());
     seda::serve(listener, app, async {
         interrupt = tokio::signal::ctrl_c().await;
     })
     .await
-    .inspect_err(|error| eprintln!("HTTP accept failed: {error}"))?;
-    interrupt.inspect_err(|error| eprintln!("Failed to wait for Ctrl+C: {error}"))
+    .context("HTTP accept failed")?;
+    interrupt.context("failed to wait for Ctrl+C")
 }
 
-fn chat() -> Result<App, BuildErrors> {
+fn chat() -> Result<App> {
+    let mut links = String::new();
+    for room in ROOMS {
+        let href = SHOW
+            .href(&ShowParams { room })
+            .with_context(|| format!("failed to generate URL for room {room}"))?;
+        links.push_str(&format!(r#"<li><a href="{href}">Room {room}</a></li>"#));
+    }
+    let list = format!("<!doctype html><title>Rooms</title><h1>Rooms</h1><ul>{links}</ul>");
     let mut builder = AppBuilder::new();
-    builder.route(&LIST, |_, _| async {
-        let links = ROOMS
-            .into_iter()
-            .map(|room| {
-                let href = SHOW
-                    .href(&ShowParams { room })
-                    .expect("a numeric room ID is a valid path segment");
-                format!(r#"<li><a href="{href}">Room {room}</a></li>"#)
-            })
-            .collect::<String>();
-        html(format!(
-            "<!doctype html><title>Rooms</title><h1>Rooms</h1><ul>{links}</ul>"
-        ))
-    });
+    builder.route(&LIST, move |_, _| ready(html(list.clone())));
     builder.route(&SHOW, |_, ShowParams { room }| async move {
         if !ROOMS.contains(&room) {
             let mut response = Response::default();
@@ -53,7 +51,7 @@ fn chat() -> Result<App, BuildErrors> {
         }
         html(room_html(room))
     });
-    builder.build()
+    builder.build().context("failed to build chat routes")
 }
 
 fn html(body: String) -> Response<String> {
