@@ -1,3 +1,3 @@
-pub fn greeting() -> &'static str {
-    "Hello, world!"
-}
+mod http;
+
+pub use http::server::serve;
