@@ -1,6 +1,11 @@
+[workspace]
+members = ["examples/chat"]
+resolver = "3"
+
 [package]
 name = "seda"
 version = "0.1.0"
 edition = "2024"
+publish = false
 
 [dependencies]
