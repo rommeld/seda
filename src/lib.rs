@@ -1,3 +1,3 @@
 mod http;
 
-pub use http::server::serve;
+pub use http::serve;

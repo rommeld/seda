@@ -15,7 +15,8 @@
 
 !src/
 !src/http/
-!src/**/*.rs
+!src/http/**.rs
+!src/**.rs
 
 !.gitignore
 

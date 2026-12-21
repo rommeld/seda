@@ -1,9 +1,10 @@
 use std::{error::Error, future::Future, io};
 
-use bytes::Bytes;
 use http::{Request, Response};
-use http_body_util::Full;
-use hyper::{body::Incoming, server::conn::http1};
+use hyper::{
+    body::{Body, Incoming},
+    server::conn::http1,
+};
 use hyper_util::{
     rt::{TokioIo, TokioTimer},
     service::TowerToHyperService,
@@ -13,17 +14,24 @@ use tower_service::Service;
 
 /// Serves HTTP/1 on an already-bound listener using a cloneable Tower service.
 ///
+/// Response bodies can stream data using Hyper's [`Body`] trait.
 /// When `stop` resolves, stops accepting and cancels and joins active connections.
 /// Accept failures are returned; connection failures are reported to stderr.
-pub async fn serve<S>(
+pub async fn serve<S, B>(
     listener: TcpListener,
     service: S,
     stop: impl Future<Output = ()>,
 ) -> io::Result<()>
 where
-    S: Service<Request<Incoming>, Response = Response<Full<Bytes>>> + Clone + Send + 'static,
-    S::Future: Send,
-    S::Error: Into<Box<dyn Error + Send + Sync>>,
+    S: Service<
+            Request<Incoming>,
+            Response = Response<B>,
+            Future: Send,
+            Error: Into<Box<dyn Error + Send + Sync>>,
+        > + Clone
+        + Send
+        + 'static,
+    B: Body<Data: Send, Error: Into<Box<dyn Error + Send + Sync>>> + Send + 'static,
 {
     tokio::pin!(stop);
     let mut connections = JoinSet::new();

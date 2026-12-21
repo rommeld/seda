@@ -9,9 +9,7 @@ edition = "2024"
 publish = false
 
 [dependencies]
-bytes = "1"
 http = "1"
-http-body-util = "0.1"
 hyper = { version = "1", features = ["http1", "server"] }
 hyper-util = { version = "0.1.22", features = ["service", "tokio"] }
 tokio = { version = "1", features = ["macros", "net", "rt"] }

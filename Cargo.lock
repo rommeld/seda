@@ -219,9 +219,7 @@ dependencies = [
 name = "seda"
 version = "0.1.0"
 dependencies = [
- "bytes 1.12.2",
  "http 1.6.0",
- "http-body-util",
  "hyper",
  "hyper-util",
  "tokio",

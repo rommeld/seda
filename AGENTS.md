@@ -5,3 +5,7 @@ seda is an opinionated Rust web framework for server-driven hypermedia applicati
 ## Conventions
 
 Always use modern, idiomatic Rust.
+
+## Commits
+
+Run `.githooks/pre-commit` on the staged changes before committing. Treat every warning as a failure, even if the hook exits successfully. Fix the code, restage, and rerun the hook. Commit only when it passes without warnings.

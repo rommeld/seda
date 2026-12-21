@@ -18,13 +18,13 @@ mod tests;
 async fn main() -> io::Result<()> {
     let listener = TcpListener::bind("127.0.0.1:8080").await?;
     println!("Chat room: http://{}/rooms/42", listener.local_addr()?);
+    let mut interrupt = Ok(());
     seda::serve(listener, Chat, async {
-        if let Err(error) = tokio::signal::ctrl_c().await {
-            eprintln!("Failed to wait for Ctrl+C: {error}");
-        }
+        interrupt = tokio::signal::ctrl_c().await;
     })
     .await
-    .inspect_err(|error| eprintln!("HTTP accept failed: {error}"))
+    .inspect_err(|error| eprintln!("HTTP accept failed: {error}"))?;
+    interrupt.inspect_err(|error| eprintln!("Failed to wait for Ctrl+C: {error}"))
 }
 
 #[derive(Clone)]
