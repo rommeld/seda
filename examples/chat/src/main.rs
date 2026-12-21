@@ -1,25 +1,27 @@
-use std::{
-    convert::Infallible,
-    future::{Ready, ready},
-    io,
-    task::{Context, Poll},
-};
+use std::io;
 
-use bytes::Bytes;
-use http::{HeaderValue, Method, Request, Response, StatusCode, header::CONTENT_TYPE};
-use http_body_util::Full;
+use http::{HeaderValue, Response, StatusCode, header::CONTENT_TYPE};
+use seda::{App, AppBuilder, BuildErrors, route};
 use tokio::net::TcpListener;
-use tower_service::Service;
 
 #[cfg(test)]
 mod tests;
 
+route!(LIST, GET, "/rooms", {});
+route!(SHOW, GET, "/rooms/{room}", { room: u64 });
+const ROOMS: [u64; 2] = [42, 43];
+
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> io::Result<()> {
+    let app = chat().map_err(io::Error::other)?;
     let listener = TcpListener::bind("127.0.0.1:8080").await?;
-    println!("Chat room: http://{}/rooms/42", listener.local_addr()?);
+    println!(
+        "Chat rooms: http://{}{}",
+        listener.local_addr()?,
+        LIST.href(&ListParams {}).map_err(io::Error::other)?
+    );
     let mut interrupt = Ok(());
-    seda::serve(listener, Chat, async {
+    seda::serve(listener, app, async {
         interrupt = tokio::signal::ctrl_c().await;
     })
     .await
@@ -27,52 +29,55 @@ async fn main() -> io::Result<()> {
     interrupt.inspect_err(|error| eprintln!("Failed to wait for Ctrl+C: {error}"))
 }
 
-#[derive(Clone)]
-struct Chat;
-
-impl<B> Service<Request<B>> for Chat {
-    type Response = Response<Full<Bytes>>;
-    type Error = Infallible;
-    type Future = Ready<Result<Self::Response, Self::Error>>;
-
-    fn poll_ready(&mut self, _: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-        Poll::Ready(Ok(()))
-    }
-
-    fn call(&mut self, request: Request<B>) -> Self::Future {
-        ready(Ok(dispatch(request)))
-    }
+fn chat() -> Result<App, BuildErrors> {
+    let mut builder = AppBuilder::new();
+    builder.route(&LIST, |_, _| async {
+        let links = ROOMS
+            .into_iter()
+            .map(|room| {
+                let href = SHOW
+                    .href(&ShowParams { room })
+                    .expect("a numeric room ID is a valid path segment");
+                format!(r#"<li><a href="{href}">Room {room}</a></li>"#)
+            })
+            .collect::<String>();
+        html(format!(
+            "<!doctype html><title>Rooms</title><h1>Rooms</h1><ul>{links}</ul>"
+        ))
+    });
+    builder.route(&SHOW, |_, ShowParams { room }| async move {
+        if !ROOMS.contains(&room) {
+            let mut response = Response::default();
+            *response.status_mut() = StatusCode::NOT_FOUND;
+            return response;
+        }
+        html(room_html(room))
+    });
+    builder.build()
 }
 
-fn dispatch<B>(request: Request<B>) -> Response<Full<Bytes>> {
-    let (status, content_type, body) = match (request.method(), request.uri().path()) {
-        (&Method::GET, "/rooms/42") => (StatusCode::OK, "text/html; charset=utf-8", ROOM_HTML),
-        _ => (
-            StatusCode::NOT_FOUND,
-            "text/plain; charset=utf-8",
-            "Not Found\n",
-        ),
-    };
-
-    let mut response = Response::new(Full::new(Bytes::from_static(body.as_bytes())));
-    *response.status_mut() = status;
-    response
-        .headers_mut()
-        .insert(CONTENT_TYPE, HeaderValue::from_static(content_type));
+fn html(body: String) -> Response<String> {
+    let mut response = Response::new(body);
+    response.headers_mut().insert(
+        CONTENT_TYPE,
+        HeaderValue::from_static("text/html; charset=utf-8"),
+    );
     response
 }
 
-const ROOM_HTML: &str = r#"<!doctype html>
+fn room_html(room: u64) -> String {
+    format!(
+        r#"<!doctype html>
 <html lang="en">
 <head>
   <meta charset="utf-8">
-  <title>Room 42</title>
+  <title>Room {room}</title>
 </head>
 <body>
   <main>
-    <h1>Room 42</h1>
+    <h1>Room {room}</h1>
     <ol aria-label="Messages">
-      <li>Welcome to room 42!</li>
+      <li>Welcome to room {room}!</li>
     </ol>
     <form aria-label="Message composer">
       <fieldset disabled>
@@ -84,4 +89,6 @@ const ROOM_HTML: &str = r#"<!doctype html>
   </main>
 </body>
 </html>
-"#;
+"#
+    )
+}

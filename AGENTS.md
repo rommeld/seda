@@ -4,7 +4,8 @@ seda is an opinionated Rust web framework for server-driven hypermedia applicati
 
 ## Conventions
 
-Always use modern, idiomatic Rust.
+- Always use modern, idiomatic Rust.
+- Update `README.md` only if the user explicitly requests it.
 
 ## Commits
 

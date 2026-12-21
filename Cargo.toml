@@ -1,6 +1,9 @@
 [workspace]
-members = ["examples/chat"]
+members = ["crates/seda-macros", "crates/seda-path", "examples/chat"]
 resolver = "3"
+
+[workspace.lints.clippy]
+unwrap_used = "deny"
 
 [package]
 name = "seda"
@@ -8,9 +11,19 @@ version = "0.1.0"
 edition = "2024"
 publish = false
 
+[lints]
+workspace = true
+
 [dependencies]
 http = "1"
+http-body-util = "0.1"
 hyper = { version = "1", features = ["http1", "server"] }
 hyper-util = { version = "0.1.22", features = ["service", "tokio"] }
+matchit = "0.9.2"
+seda-macros = { path = "crates/seda-macros" }
+seda-path = { path = "crates/seda-path" }
 tokio = { version = "1", features = ["macros", "net", "rt"] }
 tower-service = "0.3"
+
+[dev-dependencies]
+trybuild = "1"

@@ -1,0 +1,20 @@
+error[E0277]: expected `Fn(http::Request<()>, ShowParams)` signature, found `fn(http::Request<()>, SendParams) -> impl Future<Output = Response<String>> {send}`
+  --> tests/ui/wrong_handler.rs:12:42
+   |
+12 |     AppBuilder::<()>::new().route(&SHOW, send);
+   |                             -----        ^^^^ expected `Fn(http::Request<()>, ShowParams)` signature, found `fn(http::Request<()>, SendParams) -> impl Future<Output = Response<String>> {send}`
+   |                             |
+   |                             required by a bound introduced by this call
+   |
+   = help: the trait `Fn(http::Request<()>, ShowParams)` is not implemented for fn item `fn(http::Request<()>, SendParams) -> impl Future<Output = Response<String>> {send}`
+   = note: expected type with signature `fn(Request<()>, ShowParams)`
+           found fn item with signature `fn(Request<()>, SendParams)`
+note: required by a bound in `AppBuilder::<B>::route`
+  --> src/app.rs
+   |
+   | impl<B: Send + 'static> AppBuilder<B> {
+...
+   |     pub fn route<P: 'static, F, R>(
+...
+   |         handler: impl Fn(Request<B>, P) -> F + Send + Sync + 'static,
+   |                       ^^^^^^^^^^^^^^^^^^^^^^ required by this bound in `AppBuilder::<B>::route`

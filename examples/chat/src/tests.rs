@@ -15,17 +15,31 @@ use tokio::{
 };
 use tower_service::Service;
 
-use super::Chat;
+use super::chat;
 
 #[tokio::test]
-async fn serves_the_fixture_room_and_rejects_unknown_paths() {
+async fn links_both_rooms_and_rejects_unknown_paths() {
     timeout(Duration::from_secs(5), async {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let (stop, stopped) = oneshot::channel();
-        let server = tokio::spawn(seda::serve(listener, Chat, async {
+        let server = tokio::spawn(seda::serve(listener, chat().unwrap(), async {
             let _ = stopped.await;
         }));
+
+        let list = get(address, "/rooms").await;
+        let (_, body) = http_bytes::parse_response_header_easy(&list)
+            .unwrap()
+            .unwrap();
+        let html = std::str::from_utf8(body).unwrap();
+        assert!(html.contains(r#"href="/rooms/42""#));
+        assert!(html.contains(r#"href="/rooms/43""#));
+        let other = get(address, "/rooms/43").await;
+        assert!(
+            std::str::from_utf8(&other)
+                .unwrap()
+                .contains("<title>Room 43</title>")
+        );
 
         let room = get(address, "/rooms/42").await;
         let (headers, body) = http_bytes::parse_response_header_easy(&room)

@@ -1,0 +1,400 @@
+use std::{
+    collections::HashMap,
+    convert::Infallible,
+    error::Error,
+    fmt,
+    panic::Location,
+    pin::Pin,
+    sync::Arc,
+    task::{Context, Poll},
+};
+
+use http::{
+    HeaderValue, Method, Request, Response, StatusCode,
+    header::{ALLOW, CONTENT_LENGTH, TRANSFER_ENCODING},
+};
+use http_body_util::{BodyExt, combinators::UnsyncBoxBody};
+use hyper::body::{Body, Bytes, Incoming};
+use seda_path::{Pattern, RequestPath};
+use tower_service::Service;
+
+use crate::{Prefix, Route};
+
+type BoxError = Box<dyn Error + Send + Sync>;
+pub type ResponseBody = UnsyncBoxBody<Bytes, BoxError>;
+type Reply = Response<ResponseBody>;
+type BoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send>>;
+type Layer<B> = Arc<dyn Fn(Request<B>, Next<B>) -> BoxFuture<Reply> + Send + Sync>;
+type Handler<B> = dyn Fn(Request<B>, Vec<String>) -> BoxFuture<Reply> + Send + Sync;
+type PathId = usize;
+type Source = &'static Location<'static>;
+
+pub struct Endpoint<B> {
+    handler: Box<Handler<B>>,
+    layers: Vec<Layer<B>>,
+    source: Source,
+    metadata: Option<Box<Handler<B>>>,
+}
+
+impl<B> Endpoint<B> {
+    pub fn middleware<F>(
+        &mut self,
+        layer: impl Fn(Request<B>, Next<B>) -> F + Send + Sync + 'static,
+    ) -> &mut Self
+    where
+        F: Future<Output = Reply> + Send + 'static,
+    {
+        self.layers
+            .push(Arc::new(move |req, next| Box::pin(layer(req, next))));
+        self
+    }
+}
+
+pub struct Next<B> {
+    scopes: Arc<[Layer<B>]>,
+    index: usize,
+    target: Target<B>,
+}
+
+enum Target<B> {
+    Handler(Arc<Endpoint<B>>, Vec<String>),
+    Fallback(Reply),
+}
+
+impl<B> Next<B> {
+    pub fn run(mut self, request: Request<B>) -> BoxFuture<Reply> {
+        let layer = if self.index < self.scopes.len() {
+            self.scopes.get(self.index)
+        } else if let Target::Handler(endpoint, _) = &self.target {
+            endpoint.layers.get(self.index - self.scopes.len())
+        } else {
+            None
+        };
+        if let Some(layer) = layer.cloned() {
+            self.index += 1;
+            return layer(request, self);
+        }
+        match self.target {
+            Target::Handler(endpoint, values) => (endpoint.handler)(request, values),
+            Target::Fallback(response) => Box::pin(std::future::ready(response)),
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct BuildErrors(pub Vec<String>);
+
+impl fmt::Display for BuildErrors {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0.join("\n"))
+    }
+}
+
+impl Error for BuildErrors {}
+
+pub struct AppBuilder<B = Incoming> {
+    routes: Vec<(Pattern, Method, Endpoint<B>)>,
+    scopes: Vec<(Prefix, Layer<B>)>,
+}
+
+impl<B> Default for AppBuilder<B> {
+    fn default() -> Self {
+        Self {
+            routes: Vec::new(),
+            scopes: Vec::new(),
+        }
+    }
+}
+
+impl<B: Send + 'static> AppBuilder<B> {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn scope<F>(
+        &mut self,
+        prefix: Prefix,
+        layer: impl Fn(Request<B>, Next<B>) -> F + Send + Sync + 'static,
+    ) where
+        F: Future<Output = Reply> + Send + 'static,
+    {
+        self.scopes.push((
+            prefix,
+            Arc::new(move |req, next| Box::pin(layer(req, next))),
+        ));
+    }
+
+    #[track_caller]
+    pub fn route<P: 'static, F, R>(
+        &mut self,
+        route: &Route<P>,
+        handler: impl Fn(Request<B>, P) -> F + Send + Sync + 'static,
+    ) -> &mut Endpoint<B>
+    where
+        F: Future<Output = Response<R>> + Send + 'static,
+        R: Body<Data = Bytes, Error: Into<BoxError>> + Send + 'static,
+    {
+        let decode = route.codec.decode;
+        let handler = move |req, values: Vec<String>| -> BoxFuture<Reply> {
+            let Some(params) = decode(&values) else {
+                return Box::pin(std::future::ready(error(StatusCode::BAD_REQUEST)));
+            };
+            let response = handler(req, params);
+            Box::pin(async move {
+                response
+                    .await
+                    .map(|body| body.map_err(Into::into).boxed_unsync())
+            })
+        };
+        let (_, _, endpoint) = self.routes.push_mut((
+            route.pattern.clone(),
+            route.method.clone(),
+            Endpoint {
+                handler: Box::new(handler),
+                layers: Vec::new(),
+                source: Location::caller(),
+                metadata: None,
+            },
+        ));
+        endpoint
+    }
+
+    /// Registers a subscription without ever opening the stream for a HEAD request.
+    #[track_caller]
+    pub fn live<P: 'static, F, R>(
+        &mut self,
+        route: &Route<P>,
+        subscribe: impl Fn(Request<B>, P) -> F + Send + Sync + 'static,
+        metadata: impl Fn(P) -> Response<()> + Send + Sync + 'static,
+    ) -> &mut Endpoint<B>
+    where
+        F: Future<Output = Response<R>> + Send + 'static,
+        R: Body<Data = Bytes, Error: Into<BoxError>> + Send + 'static,
+    {
+        let endpoint = self.route(route, subscribe);
+        let decode = route.codec.decode;
+        endpoint.metadata = Some(Box::new(move |_, values| {
+            let reply = match decode(&values) {
+                Some(params) => metadata(params).map(|()| ResponseBody::default()),
+                None => error(StatusCode::BAD_REQUEST),
+            };
+            Box::pin(std::future::ready(reply))
+        }));
+        endpoint
+    }
+
+    pub fn build(self) -> Result<App<B>, BuildErrors> {
+        let mut groups: Vec<Group<B>> = Vec::new();
+        let mut ids = HashMap::<String, PathId>::new();
+        let mut errors = Vec::new();
+        for (pattern, method, endpoint) in self.routes {
+            let path = &pattern.canonical;
+            let source = endpoint.source;
+            if endpoint.metadata.is_some() && method != Method::GET {
+                errors.push(format!("live route {path} at {source} requires GET"));
+            }
+            if let Some(&id) = ids.get(path) {
+                let methods = &mut groups[id].methods;
+                if let Some(previous) = methods.get(&method) {
+                    errors.push(format!(
+                        "duplicate {method} {path} at {source} and {}",
+                        previous.source
+                    ));
+                } else {
+                    methods.insert(method, endpoint);
+                }
+                continue;
+            }
+            ids.insert(path.clone(), groups.len());
+            groups.push(Group {
+                pattern,
+                source,
+                methods: HashMap::from([(method, endpoint)]),
+            });
+        }
+        let mut matcher = matchit::Router::new();
+        for (id, group) in groups.iter().enumerate() {
+            let path = &group.pattern.canonical;
+            if let Err(err) = matcher.insert(path.clone(), id) {
+                let mut message = format!("{path} at {}: {err}", group.source);
+                if let matchit::InsertError::Conflict { with } = err
+                    && let Some(&other) = ids.get(&with)
+                {
+                    message.push_str(&format!(" at {}", groups[other].source));
+                }
+                errors.push(message);
+            }
+        }
+        if !errors.is_empty() {
+            return Err(BuildErrors(errors));
+        }
+        Ok(App(Arc::new(Compiled {
+            matcher,
+            paths: groups.into_iter().map(Group::compile).collect(),
+            scopes: compile_scopes(self.scopes),
+        })))
+    }
+}
+
+type Scope<B> = (Prefix, Arc<[Layer<B>]>);
+
+fn compile_scopes<B>(mut layers: Vec<(Prefix, Layer<B>)>) -> Vec<Scope<B>> {
+    layers.sort_by_key(|(prefix, _)| prefix.as_str().len());
+    let mut scopes = Vec::new();
+    for (prefix, _) in layers.iter().rev() {
+        let chain = layers
+            .iter()
+            .filter(|(parent, _)| parent.matches(prefix.as_str()))
+            .map(|(_, layer)| layer.clone())
+            .collect();
+        scopes.push((prefix.clone(), chain));
+    }
+    scopes
+}
+
+struct Group<B> {
+    pattern: Pattern,
+    source: Source,
+    methods: HashMap<Method, Endpoint<B>>,
+}
+
+impl<B> Group<B> {
+    fn compile(mut self) -> Table<B> {
+        let mut get_fallback = false;
+        if !self.methods.contains_key(&Method::HEAD)
+            && let Some(get) = self.methods.get_mut(&Method::GET)
+        {
+            if let Some(handler) = get.metadata.take() {
+                let head = Endpoint {
+                    handler,
+                    layers: get.layers.clone(),
+                    source: get.source,
+                    metadata: None,
+                };
+                self.methods.insert(Method::HEAD, head);
+            } else {
+                get_fallback = true;
+            }
+        }
+        let mut allow: Vec<_> = self.methods.keys().map(Method::as_str).collect();
+        if get_fallback {
+            allow.push("HEAD");
+        }
+        allow.sort_unstable();
+        let allow = HeaderValue::from_str(&allow.join(", "))
+            .expect("comma-separated HTTP method tokens form a valid Allow header");
+        Table {
+            pattern: self.pattern,
+            allow,
+            get_fallback,
+            methods: self
+                .methods
+                .into_iter()
+                .map(|(method, endpoint)| (method, Arc::new(endpoint)))
+                .collect(),
+        }
+    }
+}
+
+struct Table<B> {
+    pattern: Pattern,
+    get_fallback: bool,
+    methods: HashMap<Method, Arc<Endpoint<B>>>,
+    allow: HeaderValue,
+}
+
+struct Compiled<B> {
+    matcher: matchit::Router<PathId>,
+    paths: Vec<Table<B>>,
+    scopes: Vec<Scope<B>>,
+}
+
+pub struct App<B = Incoming>(Arc<Compiled<B>>);
+
+impl<B> Clone for App<B> {
+    fn clone(&self) -> Self {
+        Self(self.0.clone())
+    }
+}
+
+fn error(status: StatusCode) -> Reply {
+    let mut response = Reply::default();
+    *response.status_mut() = status;
+    response
+}
+
+impl<B> App<B> {
+    fn resolve(&self, method: &Method, path: RequestPath) -> (Target<B>, bool) {
+        let Ok(found) = self.0.matcher.at(&path.canonical) else {
+            return (Target::Fallback(error(StatusCode::NOT_FOUND)), false);
+        };
+        let table = &self.0.paths[*found.value];
+        let get_fallback = method == Method::HEAD && table.get_fallback;
+        let method = if get_fallback { &Method::GET } else { method };
+        let Some(endpoint) = table.methods.get(method) else {
+            let mut reply = error(StatusCode::METHOD_NOT_ALLOWED);
+            reply.headers_mut().insert(ALLOW, table.allow.clone());
+            return (Target::Fallback(reply), false);
+        };
+        let values = table.pattern.values(path.segments);
+        (Target::Handler(endpoint.clone(), values), get_fallback)
+    }
+
+    pub async fn dispatch(&self, request: Request<B>) -> Reply {
+        let method = request.method();
+        let head = method == Method::HEAD;
+        let path = RequestPath::parse(request.uri().path());
+        let canonical = path.as_ref().map_or("/", |path| &path.canonical);
+        let scopes = self
+            .0
+            .scopes
+            .iter()
+            .find(|(prefix, _)| prefix.matches(canonical))
+            .map(|(_, chain)| chain.clone())
+            .unwrap_or_default();
+        let (target, get_fallback) = match path {
+            Err(_) => (Target::Fallback(error(StatusCode::BAD_REQUEST)), false),
+            Ok(path) => self.resolve(method, path),
+        };
+        let mut response = Next {
+            scopes,
+            index: 0,
+            target,
+        }
+        .run(request)
+        .await;
+        if head {
+            if get_fallback
+                && !response.headers().contains_key(TRANSFER_ENCODING)
+                && !response.status().is_informational()
+                && !matches!(
+                    response.status(),
+                    StatusCode::NO_CONTENT | StatusCode::NOT_MODIFIED
+                )
+                && let Some(size) = response.body().size_hint().exact()
+            {
+                response
+                    .headers_mut()
+                    .entry(CONTENT_LENGTH)
+                    .or_insert(size.into());
+            }
+            *response.body_mut() = ResponseBody::default();
+        }
+        response
+    }
+}
+
+impl<B: Send + 'static> Service<Request<B>> for App<B> {
+    type Response = Reply;
+    type Error = Infallible;
+    type Future = BoxFuture<Result<Reply, Infallible>>;
+
+    fn poll_ready(&mut self, _: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn call(&mut self, request: Request<B>) -> Self::Future {
+        let app = self.clone();
+        Box::pin(async move { Ok(app.dispatch(request).await) })
+    }
+}

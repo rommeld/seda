@@ -4,14 +4,15 @@ version = "0.1.0"
 edition = "2024"
 publish = false
 
+[lints]
+workspace = true
+
 [dependencies]
-bytes = "1"
 http = "1"
-http-body-util = "0.1"
 seda = { path = "../.." }
 tokio = { version = "1", features = ["macros", "net", "rt", "signal"] }
-tower-service = "0.3"
 
 [dev-dependencies]
 http-bytes = { version = "0.1", default-features = false }
 tokio = { version = "1", features = ["io-util", "sync", "time"] }
+tower-service = "0.3"

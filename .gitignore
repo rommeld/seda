@@ -8,6 +8,17 @@
 !/.githooks/
 !/.githooks/pre-commit
 
+!/crates/
+!/crates/*/
+!/crates/*/src/
+!/crates/*/src/*.rs
+
+!/tests/
+!/tests/*.rs
+!/tests/ui/
+!/tests/ui/*.rs
+!/tests/ui/*.stderr
+
 !examples/
 !examples/chat/
 !examples/chat/src/**.rs
@@ -22,6 +33,7 @@
 
 !Cargo.toml
 !Cargo.lock
+!/clippy.toml
 
 !LICENSE
 

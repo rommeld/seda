@@ -1,0 +1,16 @@
+[package]
+name = "seda-macros"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+proc-macro = true
+
+[lints]
+workspace = true
+
+[dependencies]
+quote = "1"
+seda-path = { path = "../seda-path" }
+syn = "3"
