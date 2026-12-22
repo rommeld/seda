@@ -1,21 +1,25 @@
 use std::{
+    future::poll_fn,
     path::Path,
     pin::Pin,
     sync::{
         Arc,
-        atomic::{AtomicUsize, Ordering::Relaxed},
+        atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed},
     },
     task::{Context, Poll},
 };
 
 use futures_core::Stream;
-use http::Request;
+use http::{
+    HeaderMap, Request,
+    header::{CONTENT_DISPOSITION, CONTENT_TYPE},
+};
 use http_body_util::{BodyDataStream, BodyExt, LengthLimitError, Limited};
 use hyper::body::{Body, Bytes};
 use tempfile::TempDir;
 use tokio::io::AsyncWriteExt;
 
-use super::{InputError, media};
+use super::InputError;
 
 const CHUNK_BYTES: usize = 16 * 1024;
 const NO_PROGRESS_BYTES: usize = 64 * 1024;
@@ -66,37 +70,29 @@ where
     B: Body<Data = Bytes> + Send,
     B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
 {
-    let media = media(request.headers(), "multipart/form-data")?;
-    let boundary = media
-        .get_param("boundary")
-        .map(|v| v.as_str())
-        .filter(|b| {
-            !b.is_empty()
-                && b.len() <= 70
-                && !b.ends_with(' ')
-                && b.bytes()
-                    .all(|c| c.is_ascii_alphanumeric() || b"'()+_,-./:=? ".contains(&c))
-        })
-        .ok_or(InputError::Invalid)?;
+    let boundary = boundary(request.headers())?;
     let mut body = std::pin::pin!(Limited::new(request.into_body(), limits.total_bytes));
     let dir = tempfile::tempdir_in(scratch).map_err(|_| InputError::Storage)?;
     let mut parts = Vec::new();
     {
         let constraint = multer::Constraints::new()
             .size_limit(multer::SizeLimit::new().per_field(limits.part_bytes));
-        let progress = Arc::new(AtomicUsize::new(0));
+        let input = Arc::new(ParserInput::default());
         let chunks = Chunks {
             stream: body.as_mut().into_data_stream(),
             pending: Bytes::new(),
-            pause: false,
-            progress: progress.clone(),
+            input: input.clone(),
         };
         let mut parser = multer::Multipart::with_constraints(chunks, boundary, constraint);
-        while let Some(mut field) = parser.next_field().await.map_err(parse_error)? {
-            progress.store(0, Relaxed);
+        while let Some(mut field) = input
+            .parse(|cx| parser.poll_next_field(cx))
+            .await
+            .map_err(parse_error)?
+        {
             if parts.len() >= limits.parts {
                 return Err(InputError::Limit);
             }
+            check_disposition(field.headers())?;
             let name = field.name().ok_or(InputError::Invalid)?.to_owned();
             let filename = field.file_name().map(str::to_owned);
             let path = dir.path().join(parts.len().to_string());
@@ -108,14 +104,17 @@ where
                     .map_err(|_| InputError::Storage)?,
             );
             let mut bytes = 0;
-            while let Some(chunk) = field.chunk().await.map_err(parse_error)? {
-                progress.store(0, Relaxed);
+            while let Some(chunk) = input
+                .parse(|cx| Pin::new(&mut field).poll_next(cx))
+                .await
+                .transpose()
+                .map_err(parse_error)?
+            {
                 file.write_all(&chunk)
                     .await
                     .map_err(|_| InputError::Storage)?;
                 bytes += chunk.len() as u64;
             }
-            progress.store(0, Relaxed);
             file.flush().await.map_err(|_| InputError::Storage)?;
             parts.push(Part {
                 name,
@@ -130,11 +129,86 @@ where
     Ok(Uploads { dir, parts })
 }
 
+fn boundary(headers: &HeaderMap) -> Result<String, InputError> {
+    let header = headers.get(CONTENT_TYPE).ok_or(InputError::Media)?;
+    let essence = header
+        .as_bytes()
+        .split(|&b| b == b';')
+        .next()
+        .unwrap_or_default();
+    if !essence
+        .trim_ascii()
+        .eq_ignore_ascii_case(b"multipart/form-data")
+    {
+        return Err(InputError::Media);
+    }
+    let media: mime::Mime = header
+        .to_str()
+        .map_err(|_| InputError::Invalid)?
+        .parse()
+        .map_err(|_| InputError::Invalid)?;
+    let mut boundaries = media.params().filter(|(name, _)| *name == "boundary");
+    let (_, value) = boundaries.next().ok_or(InputError::Invalid)?;
+    let value = value.as_str();
+    if boundaries.next().is_some()
+        || value.is_empty()
+        || value.len() > 70
+        || value.ends_with(' ')
+        || !value
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"'()+_,-./:=? ".contains(&c))
+    {
+        return Err(InputError::Invalid);
+    }
+    Ok(value.to_owned())
+}
+
+fn check_disposition(headers: &HeaderMap) -> Result<(), InputError> {
+    let mut dispositions = headers.get_all(CONTENT_DISPOSITION).iter();
+    let value = dispositions.next().ok_or(InputError::Invalid)?;
+    let kind = value
+        .as_bytes()
+        .split(|&b| b == b';')
+        .next()
+        .unwrap_or_default();
+    if dispositions.next().is_some() || !kind.trim_ascii().eq_ignore_ascii_case(b"form-data") {
+        return Err(InputError::Invalid);
+    }
+    Ok(())
+}
+
+#[derive(Default)]
+struct ParserInput {
+    allow_chunk: AtomicBool,
+    bytes_without_progress: AtomicUsize,
+}
+
+impl ParserInput {
+    /// Let Multer parse buffered bytes first. Supply one more chunk only if it cannot advance.
+    async fn parse<T>(&self, mut poll: impl FnMut(&mut Context<'_>) -> Poll<T>) -> T {
+        poll_fn(|cx| {
+            let result = match poll(cx) {
+                Poll::Pending => {
+                    self.allow_chunk.store(true, Relaxed);
+                    let result = poll(cx);
+                    self.allow_chunk.store(false, Relaxed);
+                    result
+                }
+                result => result,
+            };
+            if result.is_ready() {
+                self.bytes_without_progress.store(0, Relaxed);
+            }
+            result
+        })
+        .await
+    }
+}
+
 struct Chunks<B> {
     stream: BodyDataStream<B>,
     pending: Bytes,
-    pause: bool,
-    progress: Arc<AtomicUsize>,
+    input: Arc<ParserInput>,
 }
 
 impl<B: Body<Data = Bytes> + Unpin> Stream for Chunks<B>
@@ -144,8 +218,7 @@ where
     type Item = Result<Bytes, Box<dyn std::error::Error + Send + Sync>>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        if std::mem::take(&mut self.pause) {
-            cx.waker().wake_by_ref();
+        if !self.input.allow_chunk.swap(false, Relaxed) {
             return Poll::Pending;
         }
         while self.pending.is_empty() {
@@ -155,11 +228,11 @@ where
                 None => return Poll::Ready(None),
             }
         }
-        self.pause = true;
         let len = self.pending.len().min(CHUNK_BYTES);
-        if self.progress.fetch_add(len, Relaxed) + len > NO_PROGRESS_BYTES {
+        if self.input.bytes_without_progress.fetch_add(len, Relaxed) + len > NO_PROGRESS_BYTES {
             return Poll::Ready(Some(Err(Box::new(InputError::Limit))));
         }
+        cx.waker().wake_by_ref();
         Poll::Ready(Some(Ok(self.pending.split_to(len))))
     }
 }

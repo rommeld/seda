@@ -1,7 +1,9 @@
 use std::{
     convert::Infallible,
     future::{Future, poll_fn},
+    path::PathBuf,
     pin::Pin,
+    sync::{Arc, Mutex},
     task::{Context, Poll},
 };
 
@@ -159,6 +161,126 @@ async fn query_and_json_can_read_the_same_request_once() {
 }
 
 const MULTIPART: &str = "multipart/form-data; boundary=example";
+
+#[derive(Default)]
+struct ReadProgress {
+    frames: usize,
+    frames_before_file: usize,
+    written_while_reading: bool,
+}
+
+struct CountingUpload {
+    prefix: Option<Bytes>,
+    remaining: usize,
+    scratch: PathBuf,
+    progress: Arc<Mutex<ReadProgress>>,
+}
+
+impl Body for CountingUpload {
+    type Data = Bytes;
+    type Error = Infallible;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        _: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, Infallible>>> {
+        const DATA: &[u8] = &[b'x'; 16 * 1024];
+        if let Some(prefix) = self.prefix.take() {
+            return Poll::Ready(Some(Ok(Frame::data(prefix))));
+        }
+        let next = match self.remaining {
+            0 => return Poll::Ready(None),
+            1 => Bytes::from_static(b"\r\n--example--\r\n"),
+            _ => {
+                let metadata = self
+                    .scratch
+                    .read_dir()
+                    .unwrap()
+                    .flatten()
+                    .find_map(|dir| dir.path().join("32").metadata().ok());
+                let mut progress = self.progress.lock().unwrap();
+                progress.frames += 1;
+                progress.frames_before_file += usize::from(metadata.is_none());
+                progress.written_while_reading |= metadata.is_some_and(|meta| meta.len() != 0);
+                Bytes::from_static(DATA)
+            }
+        };
+        self.remaining -= 1;
+        Poll::Ready(Some(Ok(Frame::data(next))))
+    }
+}
+
+#[tokio::test]
+async fn upload_backpressure_is_independent_of_preceding_parts() {
+    for (limit, expected) in [(512 * 1024, Ok(())), (4096, Err(InputError::Limit))] {
+        let scratch = tempfile::tempdir().unwrap();
+        let mut prefix =
+            "--example\r\nContent-Disposition: form-data; name=\"choice\"\r\n\r\n1\r\n".repeat(32);
+        prefix.push_str("--example\r\nContent-Disposition: form-data; name=\"file\"; filename=\"draft.txt\"\r\n\r\n");
+        let progress = Arc::new(Mutex::new(ReadProgress::default()));
+        let req = Request::post("/")
+            .header("content-type", MULTIPART)
+            .body(CountingUpload {
+                prefix: Some(prefix.into()),
+                remaining: 33,
+                scratch: scratch.path().to_owned(),
+                progress: progress.clone(),
+            })
+            .unwrap();
+        let upload = input::multipart(
+            req,
+            scratch.path(),
+            UploadLimits {
+                parts: 40,
+                part_bytes: limit,
+                total_bytes: 600_000,
+            },
+        )
+        .await;
+        let progress = progress.lock().unwrap();
+        assert_eq!(progress.frames_before_file, 0);
+        if expected.is_ok() {
+            assert_eq!(upload.unwrap().parts()[32].bytes, 512 * 1024);
+            assert_eq!(progress.frames, 32);
+            assert!(progress.written_while_reading);
+        } else {
+            let error = upload.unwrap_err();
+            assert_eq!(Some(&error), expected.as_ref().err());
+            assert_eq!(
+                WriteError::from(error),
+                WriteError::Public(StatusCode::PAYLOAD_TOO_LARGE)
+            );
+            assert_eq!(progress.frames, 1);
+        }
+        assert_eq!(scratch.path().read_dir().unwrap().count(), 0);
+    }
+}
+
+#[tokio::test]
+async fn invalid_multipart_parameters_and_disposition_are_bad_requests() {
+    let scratch = tempfile::tempdir().unwrap();
+    let data = b"--example\r\nContent-Disposition: FORM-DATA; name=\"valid\"\r\n\r\nfirst\r\n--example\r\nContent-Disposition: attachment; name=\"invalid\"\r\n\r\nsecond\r\n--example--\r\n";
+    let limits = UploadLimits {
+        parts: 2,
+        part_bytes: 16,
+        total_bytes: 1024,
+    };
+    for media in [
+        MULTIPART,
+        "multipart/form-data; boundary=\"\"",
+        "multipart/form-data",
+    ] {
+        let err = input::multipart(request(media, data, 3), scratch.path(), limits)
+            .await
+            .unwrap_err();
+        assert_eq!(err, InputError::Invalid, "{media}");
+        assert_eq!(
+            WriteError::from(err),
+            WriteError::Public(StatusCode::BAD_REQUEST)
+        );
+        assert_eq!(scratch.path().read_dir().unwrap().count(), 0);
+    }
+}
 
 fn upload_data() -> Vec<u8> {
     b"--example\r\nContent-Disposition: form-data; name=\"files\"; filename=\"draft.txt\"\r\n\r\nalpha\r\n--example\r\nContent-Disposition: form-data; name=\"files\"; filename=\"other.txt\"\r\n\r\nbravo\r\n--example--\r\n".to_vec()
