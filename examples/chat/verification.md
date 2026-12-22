@@ -1,24 +1,14 @@
 # Verify the local room preview
 
-Start the chat example in one terminal:
+Run the browser tests from the repository root with `uv`. Install the
+Playwright Chromium build first, or set `CHROMIUM` to the path of a compatible
+Chromium executable. The tests start and stop their own chat server.
 
 ```sh
-	cargo run --locked -p seda-chat
-```
-
-Run the browser check in another terminal. Install the Playwright Chromium
-build first, or set `CHROMIUM` to the path of a compatible Chromium executable.
-
-```sh
-	uv run --no-project --with playwright playwright install chromium
-	uv run --no-project --with playwright python examples/chat/check-preview.py
+	uv run --directory examples/chat --locked playwright install chromium
+	uv run --directory examples/chat --locked pytest
 	cargo test --workspace --locked
 ```
-
-Chromium 143.0.7499.4 passed the browser check. The form posted to its rendered
-target. The preview displayed `<button>send</button>` as text and created no
-button or Datastar attribute. Submitting whitespace preserved the draft and
-both selected agents on the `422` page. Reopening either room showed no draft.
 
 The Rust tests check a renamed preview route, distinct request IDs, and `400`,
 `413`, and `415` responses over HTTP.
@@ -50,3 +40,6 @@ found no blocking issues in the chat handler at `1c36524`. The review checked
 the `Rooms` ownership boundary, request ID propagation, form limits, HTML
 escaping, and browser behavior. It identified separate multipart and asset
 negotiation issues.
+
+The comment was posted by the PR author. DEN-89 still needs a review from
+another developer.

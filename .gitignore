@@ -29,7 +29,10 @@
 !examples/chat/
 !examples/chat/src/**.rs
 !examples/chat/Cargo.toml
-!examples/chat/check-preview.py
+!examples/chat/pyproject.toml
+!examples/chat/uv.lock
+!examples/chat/tests/
+!examples/chat/tests/*.py
 !examples/chat/verification.md
 
 !src/

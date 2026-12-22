@@ -1,4 +1,7 @@
-use std::sync::Arc;
+use std::{
+    net::{Ipv4Addr, SocketAddrV4},
+    sync::Arc,
+};
 
 use anyhow::{Context, Result};
 use http::StatusCode;
@@ -26,10 +29,19 @@ async fn main() -> Result<()> {
     let path = LIST
         .href(&ListParams {})
         .context("failed to generate room list URL")?;
-    let address = "127.0.0.1:8080";
+    let port = std::env::var("SEDA_CHAT_PORT")
+        .ok()
+        .map(|port| port.parse())
+        .transpose()
+        .context("invalid SEDA_CHAT_PORT")?
+        .unwrap_or(8080);
+    let address = SocketAddrV4::new(Ipv4Addr::LOCALHOST, port);
     let listener = TcpListener::bind(address)
         .await
         .with_context(|| format!("failed to bind chat server to {address}"))?;
+    let address = listener
+        .local_addr()
+        .context("failed to get chat server address")?;
     println!("Chat rooms: http://{address}{path}");
     let mut interrupt = Ok(());
     seda::serve(listener, request_id::Layer.layer(app), async {
