@@ -1,6 +1,6 @@
 use anyhow::{Context, Result};
 use http::StatusCode;
-use seda::{App, AppBuilder, route};
+use seda::{App, AppBuilder, Html, route};
 use tokio::net::TcpListener;
 
 #[cfg(test)]
@@ -40,12 +40,14 @@ fn chat() -> Result<App> {
     }
     let list = format!("<!doctype html><title>Rooms</title><h1>Rooms</h1><ul>{links}</ul>");
     let mut builder = AppBuilder::new();
-    builder.writer_route(&LIST, move |_, _, writer| writer.html(list.clone()));
+    builder.writer_route(&LIST, move |_, _, writer| {
+        writer.html(Html::trusted_markup(list.clone()))
+    });
     builder.writer_route(&SHOW, |_, ShowParams { room }, writer| async move {
         if !ROOMS.contains(&room) {
             return writer.text(StatusCode::NOT_FOUND, String::new()).await;
         }
-        writer.html(room_html(room)).await
+        writer.html(Html::trusted_markup(room_html(room))).await
     });
     builder.build().context("failed to build chat routes")
 }

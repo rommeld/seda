@@ -7,7 +7,7 @@ use std::{
 
 use http::{Request, Response, StatusCode};
 use http_body_util::BodyExt;
-use seda::{AppBuilder, HandlerExit, LiveLimits, WriteError, Writer, route};
+use seda::{AppBuilder, HandlerExit, Html, LiveLimits, WriteError, Writer, route};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
@@ -242,7 +242,7 @@ async fn live_exit_without_reply_does_not_wait_for_retained_writer() {
     assert_eq!(exits.try_recv().unwrap(), HandlerExit::MissingReply);
     let writer = held.try_recv().ok().unwrap();
     assert_eq!(
-        writer.html("too late".into()).await,
+        writer.html(Html::text("too late")).await,
         Err(WriteError::Closed)
     );
 }
@@ -256,7 +256,7 @@ async fn live_exit_seals_the_response_before_notifying_the_observer() {
         let mut builder = AppBuilder::new();
         builder.on_handler_exit(move |exit| {
             let writer = at_exit.lock().unwrap().take().unwrap();
-            let mut write = std::pin::pin!(writer.html("late".into()));
+            let mut write = std::pin::pin!(writer.html(Html::text("late")));
             let Poll::Ready(result) = write.as_mut().poll(&mut Context::from_waker(Waker::noop()))
             else {
                 panic!("expected a terminal write to be ready");

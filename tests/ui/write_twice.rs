@@ -1,8 +1,8 @@
-use seda_writer::{WriteError, Writer};
+use seda_writer::{Html, WriteError, Writer};
 
 async fn reply(writer: Writer) -> Result<(), WriteError> {
-    writer.html("first".into()).await?;
-    writer.html("second".into()).await
+    writer.html(Html::text("first")).await?;
+    writer.html(Html::text("second")).await
 }
 
 fn main() {}

@@ -6,7 +6,7 @@ use std::{
 
 use http::{Request, Response, StatusCode};
 use http_body_util::BodyExt;
-use seda::{AppBuilder, HandlerExit, LiveLimits, Prefix, WriteError, route};
+use seda::{AppBuilder, HandlerExit, Html, LiveLimits, Prefix, WriteError, route};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
@@ -40,7 +40,7 @@ async fn dropping_a_pending_response_cancels_the_producer() {
             let _alive = req.into_body();
             notify.notify_one();
             pending::<()>().await;
-            writer.html(String::new()).await
+            writer.html(Html::default()).await
         }
     });
     let app = builder.build().unwrap();
@@ -63,12 +63,12 @@ async fn failed_and_missing_writes_do_not_hang_or_expose_errors() {
     let mut exits = observe(&mut builder);
     builder.writer_route(&SHOW, |_, params, writer| async move {
         match params.room {
-            1 => writer.html("x".repeat(1_048_577)).await,
+            1 => writer.html(Html::text(&"x".repeat(1_048_577))).await,
             2 => Ok(()),
             3 => panic!("private detail"),
             4 => Err(WriteError::InvalidLine),
             _ => {
-                let _ = writer.html("x".repeat(1_048_577)).await;
+                let _ = writer.html(Html::text(&"x".repeat(1_048_577))).await;
                 pending().await
             }
         }
@@ -173,7 +173,7 @@ async fn writer_routes_keep_decoding_middleware_and_head_metadata() {
     builder
         .writer_route(&SHOW, |req, params, writer| async move {
             assert_eq!(req.extensions().get::<String>().unwrap(), "scope endpoint");
-            writer.html(params.room.to_string()).await
+            writer.html(Html::text(&params.room.to_string())).await
         })
         .middleware(|mut req, next| async move {
             req.extensions_mut()
@@ -249,7 +249,7 @@ async fn spawned_pending_handler_stops_on_disconnect_or_shutdown() {
                         let _alive = alive;
                         start.notify_one();
                         gate.notified().await;
-                        writer.html("late".into()).await
+                        writer.html(Html::text("late")).await
                     }
                 })
                 .middleware(|req, next| async move { tokio::spawn(next.run(req)).await.unwrap() });
