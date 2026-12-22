@@ -29,8 +29,15 @@
 !examples/chat/
 !examples/chat/src/**.rs
 !examples/chat/Cargo.toml
+!examples/chat/pyproject.toml
+!examples/chat/uv.lock
+!examples/chat/tests/
+!examples/chat/tests/*.py
+!examples/chat/verification.md
 
 !src/
+!src/input/
+!src/input/*.rs
 !src/http/
 !src/http/**.rs
 !src/**.rs

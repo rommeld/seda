@@ -10,10 +10,15 @@ workspace = true
 [dependencies]
 anyhow = "1"
 http = "1"
+hyper = "1"
+maud.workspace = true
 seda = { path = "../.." }
+serde.workspace = true
 tokio = { version = "1", features = ["macros", "net", "rt", "signal"] }
+tower-layer = "0.3"
+tower-service = "0.3"
 
 [dev-dependencies]
 http-bytes = { version = "0.1", default-features = false }
+scraper = { version = "0.29", default-features = false }
 tokio = { version = "1", features = ["io-util", "sync", "time"] }
-tower-service = "0.3"

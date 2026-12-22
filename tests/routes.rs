@@ -245,6 +245,153 @@ async fn scopes_wrap_endpoint_and_fallback_in_prefix_order() {
 }
 
 #[tokio::test]
+async fn tower_preserves_readiness_and_route_layers_unwind_in_reverse_order() {
+    use hyper::service::Service as _;
+    use hyper_util::service::TowerToHyperService;
+    use std::{
+        convert::Infallible,
+        sync::{Arc, Mutex},
+    };
+    use tower_service::Service;
+
+    #[derive(Clone, Default)]
+    struct Trace(Arc<Mutex<Vec<(&'static str, bool)>>>);
+    impl Trace {
+        fn record(&self, name: &'static str, enter: bool) {
+            self.0.lock().unwrap().push((name, enter));
+        }
+    }
+
+    struct Tower {
+        app: seda::App<()>,
+        ready: bool,
+    }
+
+    impl Clone for Tower {
+        fn clone(&self) -> Self {
+            Self {
+                app: self.app.clone(),
+                ready: false,
+            }
+        }
+    }
+
+    impl Service<Request<()>> for Tower {
+        type Response = Response<ResponseBody>;
+        type Error = Infallible;
+        type Future =
+            std::pin::Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send>>;
+        fn poll_ready(
+            &mut self,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            std::task::ready!(self.app.poll_ready(cx))?;
+            self.ready = true;
+            std::task::Poll::Ready(Ok(()))
+        }
+        fn call(&mut self, mut req: Request<()>) -> Self::Future {
+            assert!(
+                std::mem::take(&mut self.ready),
+                "call on a service instance that was not readied"
+            );
+            let trace = req.extensions().get::<Trace>().unwrap().clone();
+            trace.record("Tower", true);
+            req.headers_mut()
+                .insert("x-request-id", "room-request".parse().unwrap());
+            let response = self.app.call(req);
+            Box::pin(async move {
+                let mut reply = response.await?;
+                trace.record("Tower", false);
+                reply
+                    .headers_mut()
+                    .insert("x-request-id", "room-request".parse().unwrap());
+                Ok(reply)
+            })
+        }
+    }
+
+    async fn layer(req: Request<()>, next: Next<()>, name: &'static str) -> Response<ResponseBody> {
+        assert_eq!(req.headers()["x-request-id"], "room-request");
+        let trace = req.extensions().get::<Trace>().unwrap().clone();
+        trace.record(name, true);
+        let reply = next.run(req).await;
+        trace.record(name, false);
+        reply
+    }
+
+    let mut builder = AppBuilder::new();
+    builder.scope(Prefix::new("/rooms").unwrap(), |req, next| {
+        layer(req, next, "child")
+    });
+    builder.scope(Prefix::new("/").unwrap(), |req, next| {
+        layer(req, next, "parent")
+    });
+    builder
+        .writer_route(&SHOW, |req, _, writer| async move {
+            assert_eq!(req.headers()["x-request-id"], "room-request");
+            let trace = req.extensions().get::<Trace>().unwrap();
+            trace.record("handler", true);
+            writer.html(seda::Html::text("Room")).await
+        })
+        .middleware(|req, next| layer(req, next, "endpoint"));
+    let tower = TowerToHyperService::new(Tower {
+        app: builder.build().unwrap(),
+        ready: false,
+    });
+    for (method, path, status, order) in [
+        (
+            Method::GET,
+            "/rooms/42",
+            200,
+            &["Tower", "parent", "child", "endpoint", "handler"][..],
+        ),
+        (
+            Method::GET,
+            "/rooms/no/such/path",
+            404,
+            &["Tower", "parent", "child"][..],
+        ),
+        (
+            Method::POST,
+            "/rooms/42",
+            405,
+            &["Tower", "parent", "child"][..],
+        ),
+        (Method::GET, "/rooms2", 404, &["Tower", "parent"][..]),
+    ] {
+        let trace = Trace::default();
+        let reply = tower
+            .call(
+                Request::builder()
+                    .method(method)
+                    .uri(path)
+                    .extension(trace.clone())
+                    .body(())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(reply.status(), status);
+        assert_eq!(reply.headers()["x-request-id"], "room-request");
+        if status == 405 {
+            assert_eq!(reply.headers()["allow"], "GET, HEAD");
+        }
+        let expected: Vec<_> = order
+            .iter()
+            .map(|name| (*name, true))
+            .chain(
+                order
+                    .iter()
+                    .rev()
+                    .filter(|&&name| name != "handler")
+                    .map(|name| (*name, false)),
+            )
+            .collect();
+        assert_eq!(*trace.0.lock().unwrap(), expected);
+    }
+}
+
+#[tokio::test]
 async fn trailing_slash_scope_preserves_the_boundary_for_routes_and_fallbacks() {
     route!(LIST, GET, "/rooms", {});
     route!(INDEX, GET, "/rooms/", {});

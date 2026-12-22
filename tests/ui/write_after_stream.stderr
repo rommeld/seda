@@ -5,7 +5,7 @@ error[E0382]: use of moved value: `writer`
   |                ------ move occurs because `writer` has type `Writer`, which does not implement the `Copy` trait
 4 |     let _stream = writer.start_sse().await?;
   |                          ----------- `writer` moved due to this method call
-5 |     writer.html("second".into()).await
+5 |     writer.html(Html::text("second")).await
   |     ^^^^^^ value used here after move
   |
 note: `seda_writer::Writer::start_sse` takes ownership of the receiver `self`, which moves `writer`

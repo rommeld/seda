@@ -1,0 +1,15 @@
+error[E0308]: mismatched types
+ --> tests/ui/raw_html.rs:4:25
+  |
+4 |     let _ = writer.html(untrusted).await;
+  |                    ---- ^^^^^^^^^ expected `Html`, found `String`
+  |                    |
+  |                    arguments to this method are incorrect
+  |
+note: method defined here
+ --> crates/seda-writer/src/lib.rs
+  |
+  | impl Writer {
+  |     /// Hand off a complete HTML page of at most 1 MiB.
+  |     pub async fn html(self, html: Html) -> Result<(), WriteError> {
+  |                  ^^^^

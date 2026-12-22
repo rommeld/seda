@@ -18,7 +18,9 @@ use std::{
 use http::{HeaderValue, Response, StatusCode, header::CONTENT_TYPE};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 
+mod html;
 mod limits;
+pub use html::Html;
 pub use limits::{LiveLimits, LiveStats};
 
 const MAX_REPLY: usize = 1024 * 1024;
@@ -159,8 +161,12 @@ impl Coordinator {
 
 impl Writer {
     /// Hand off a complete HTML page of at most 1 MiB.
-    pub async fn html(self, html: String) -> Result<(), WriteError> {
-        self.reply(StatusCode::OK, "text/html; charset=utf-8", html)
+    pub async fn html(self, html: Html) -> Result<(), WriteError> {
+        self.html_status(StatusCode::OK, html).await
+    }
+
+    pub async fn html_status(self, status: StatusCode, html: Html) -> Result<(), WriteError> {
+        self.reply(status, "text/html; charset=utf-8", html.into_string())
     }
 
     /// Hand off a complete plain-text reply of at most 1 MiB.

@@ -1,7 +1,7 @@
 use std::{sync::Arc, time::Duration};
 
 use http::{Request, StatusCode};
-use seda::route;
+use seda::{Html, route};
 use seda_writer::{Body, Coordinator, HandoffError, WriteError, Writer, exchange};
 use tokio::{sync::Barrier, time::timeout};
 
@@ -10,7 +10,11 @@ route!(SEND, POST, "/rooms/{room}/messages", { room: u64 });
 route!(LIVE, GET, "/rooms/{room}/live", { room: u64 });
 
 async fn room(_: Request<()>, params: ShowParams, writer: Writer) -> Result<(), WriteError> {
-    writer.html(format!("<h1>Room {}</h1>", params.room)).await
+    writer
+        .html(Html::from_maud(
+            maud::html! { h1 { "Room " (params.room) } },
+        ))
+        .await
 }
 
 async fn command(req: Request<()>, params: SendParams, writer: Writer) -> Result<(), WriteError> {
@@ -63,11 +67,14 @@ async fn distinguishes_missing_and_failed_writes_without_waiting_for_a_response(
     assert_eq!(receive(head).await.unwrap_err(), HandoffError::Missing);
 
     let (head, writer) = exchange();
-    drop(writer.html("never polled".into()));
+    drop(writer.html(Html::text("never polled")));
     assert_eq!(receive(head).await.unwrap_err(), HandoffError::Missing);
 
     let (head, writer) = exchange();
-    let failure = writer.html("a".repeat(1024 * 1024 + 1)).await.unwrap_err();
+    let failure = writer
+        .html(Html::text(&"a".repeat(1024 * 1024 + 1)))
+        .await
+        .unwrap_err();
     assert_eq!(failure, WriteError::TooLarge);
     assert_eq!(
         receive(head).await.unwrap_err(),
@@ -76,7 +83,7 @@ async fn distinguishes_missing_and_failed_writes_without_waiting_for_a_response(
 
     let (head, writer) = exchange();
     drop(head);
-    assert_eq!(writer.html(String::new()).await, Err(WriteError::Closed));
+    assert_eq!(writer.html(Html::default()).await, Err(WriteError::Closed));
 }
 
 #[tokio::test]

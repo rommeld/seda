@@ -1,5 +1,5 @@
 use http::{HeaderValue, Response, header::CONTENT_TYPE};
-use seda::{AppBuilder, LiveLimits, route};
+use seda::{AppBuilder, Html, LiveLimits, route};
 use seda_bench::{CADENCE, COMMENT, LIVE_EVENTS, SLOW_EVENTS, SSE, message, room};
 use tokio::net::TcpListener;
 
@@ -12,7 +12,7 @@ async fn main() -> anyhow::Result<()> {
     let mut builder = AppBuilder::new();
     let limits = LiveLimits::default();
     builder.writer_route(&SHOW, |_, params, writer| async move {
-        writer.html(room(params.room)).await
+        writer.html(Html::trusted_markup(room(params.room))).await
     });
     builder.writer_live(
         &LIVE,

@@ -5,6 +5,9 @@ yanked = "deny"
 multiple-versions = "deny"
 wildcards = "deny"
 allow-wildcard-paths = true
+skip = [
+    { name = "io-lifetimes", version = "2.0.4", reason = "cap-primitives uses io-lifetimes 3 directly and io-lifetimes 2 through fs-set-times" },
+]
 
 [sources]
 unknown-registry = "deny"

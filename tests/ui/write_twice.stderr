@@ -3,7 +3,7 @@ error[E0382]: use of moved value: `writer`
   |
 3 | async fn reply(writer: Writer) -> Result<(), WriteError> {
   |                ------ move occurs because `writer` has type `Writer`, which does not implement the `Copy` trait
-4 |     writer.html("first".into()).await?;
+4 |     writer.html(Html::text("first")).await?;
   |     ------ value moved here
-5 |     writer.html("second".into()).await
+5 |     writer.html(Html::text("second")).await
   |     ^^^^^^ value used here after move
