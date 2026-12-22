@@ -331,7 +331,6 @@ async fn tower_preserves_readiness_and_route_layers_unwind_in_reverse_order() {
             assert_eq!(req.headers()["x-request-id"], "room-request");
             let trace = req.extensions().get::<Trace>().unwrap();
             trace.record("handler", true);
-            trace.record("handler", false);
             writer.html(seda::Html::text("Room")).await
         })
         .middleware(|req, next| layer(req, next, "endpoint"));
@@ -380,7 +379,13 @@ async fn tower_preserves_readiness_and_route_layers_unwind_in_reverse_order() {
         let expected: Vec<_> = order
             .iter()
             .map(|name| (*name, true))
-            .chain(order.iter().rev().map(|name| (*name, false)))
+            .chain(
+                order
+                    .iter()
+                    .rev()
+                    .filter(|&&name| name != "handler")
+                    .map(|name| (*name, false)),
+            )
             .collect();
         assert_eq!(*trace.0.lock().unwrap(), expected);
     }

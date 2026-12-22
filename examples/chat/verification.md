@@ -25,12 +25,13 @@ The Rust tests check a renamed preview route, distinct request IDs, and `400`,
 
 ## R02 middleware order
 
-The supplied R02 contract puts Tower outside dispatch. Dispatch selects the
-route and matching scopes before running handler middleware. The [routing
-test](../../tests/routes.rs) verifies Tower, parent scope, child scope,
-endpoint middleware, and handler entry, followed by reverse exit for a
-handler that writes and returns. It uses the same Tower-to-Hyper adapter as
-`serve` and checks readiness on the service instance that handles the call.
+The [R02 follow-up review](https://github.com/rommeld/seda/pull/2#issuecomment-7968060032)
+confirms that Tower runs outside dispatch. Dispatch selects the route and
+matching scopes before running handler middleware. The [routing test](../../tests/routes.rs)
+verifies Tower, parent scope, child scope, endpoint middleware, and handler
+entry. The response passes back through the middleware and Tower in reverse.
+The test uses the same Tower-to-Hyper adapter as `serve` and checks readiness
+on the service instance that handles the call.
 Routing `404` and `405` responses skip endpoint middleware. A `405` retains
 `Allow`, and `/rooms2` does not match the `/rooms` scope.
 
@@ -38,9 +39,14 @@ This verifies the order and readiness for DEN-86, not the full R02 contract.
 Handlers still receive the request, typed parameters, and a `Writer`
 separately. Middleware returns a response rather than a typed error.
 `Next::run` returns at response handoff and does not wait for post-reply work.
+The [supervision test](../../tests/supervision.rs) reads the `202` with endpoint
+and scope headers before releasing the handler. The exit observer reports the
+handler outcome separately.
 
 ## Review
 
-Independent review is pending. Review the `Rooms` ownership boundary, request
-ID propagation, byte and field limits, and the HTML escaping in `src/views.rs`
-within this example.
+The [complete handler review](https://github.com/rommeld/seda/pull/2#issuecomment-7968002534)
+found no blocking issues in the chat handler at `1c36524`. The review checked
+the `Rooms` ownership boundary, request ID propagation, form limits, HTML
+escaping, and browser behavior. It identified separate multipart and asset
+negotiation issues.

@@ -303,6 +303,12 @@ async fn server_owns_work_after_connection_close_and_joins_it_on_shutdown() {
         let mut exits = observe(&mut builder);
         let release = Arc::new(Barrier::new(2));
         let gate = release.clone();
+        builder.scope(Prefix::new("/rooms").unwrap(), |req, next| async move {
+            let mut reply = next.run(req).await;
+            assert_eq!(reply.headers()["x-endpoint"], "ready");
+            reply.headers_mut().insert("x-room-scope", "ready".parse().unwrap());
+            reply
+        });
         builder.writer_route(&SEND, move |_, params, writer| {
             let gate = gate.clone();
             async move {
@@ -315,7 +321,9 @@ async fn server_owns_work_after_connection_close_and_joins_it_on_shutdown() {
                 }
             }
         }).middleware(|req, next| async move {
-            tokio::spawn(next.run(req)).await.unwrap()
+            let mut reply = tokio::spawn(next.run(req)).await.unwrap();
+            reply.headers_mut().insert("x-endpoint", "ready".parse().unwrap());
+            reply
         });
         let app = builder.build().unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -339,6 +347,8 @@ async fn server_owns_work_after_connection_close_and_joins_it_on_shutdown() {
             let (headers, body) = reply.split_once("\r\n\r\n").unwrap();
             assert!(headers.starts_with("HTTP/1.1 202 "));
             assert!(headers.contains("content-type: text/plain; charset=utf-8"));
+            assert!(headers.contains("x-endpoint: ready"));
+            assert!(headers.contains("x-room-scope: ready"));
             assert_eq!(body, "queued");
             drop(socket);
             assert!(exits.try_recv().is_err());
