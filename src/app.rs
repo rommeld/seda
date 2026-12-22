@@ -17,7 +17,7 @@ use hyper::body::{Body, Bytes, Incoming};
 use seda_path::{Pattern, RequestPath};
 use tower_service::Service;
 
-use crate::{Prefix, Route};
+use crate::{HandlerExit, Prefix, Route, WriteError, Writer, supervisor::Supervisor};
 
 type BoxError = Box<dyn Error + Send + Sync>;
 pub type ResponseBody = UnsyncBoxBody<Bytes, BoxError>;
@@ -87,6 +87,7 @@ pub struct BuildErrors(pub Vec<String>);
 pub struct AppBuilder<B = Incoming> {
     routes: Vec<(Pattern, Method, Endpoint<B>)>,
     scopes: Vec<(Prefix, Layer<B>)>,
+    supervisor: Supervisor,
 }
 
 impl<B> Default for AppBuilder<B> {
@@ -94,6 +95,7 @@ impl<B> Default for AppBuilder<B> {
         Self {
             routes: Vec::new(),
             scopes: Vec::new(),
+            supervisor: Supervisor::default(),
         }
     }
 }
@@ -101,6 +103,11 @@ impl<B> Default for AppBuilder<B> {
 impl<B: Send + 'static> AppBuilder<B> {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Observe the outcome of each Writer handler, including work after a reply.
+    pub fn on_handler_exit(&mut self, observe: impl Fn(HandlerExit) + Send + Sync + 'static) {
+        self.supervisor.observe(observe);
     }
 
     pub fn scope<F>(
@@ -126,17 +133,53 @@ impl<B: Send + 'static> AppBuilder<B> {
         F: Future<Output = Response<R>> + Send + 'static,
         R: Body<Data = Bytes, Error: Into<BoxError>> + Send + 'static,
     {
-        let decode = route.codec.decode;
-        let handler = move |req, values: Vec<String>| -> BoxFuture<Reply> {
-            let Some(params) = decode(&values) else {
-                return Box::pin(std::future::ready(error(StatusCode::BAD_REQUEST)));
-            };
+        self.register(route, move |req, params| {
             let response = handler(req, params);
             Box::pin(async move {
                 response
                     .await
                     .map(|body| body.map_err(Into::into).boxed_unsync())
             })
+        })
+    }
+
+    /// Register a supervised short reply. A successful write hands the response
+    /// to the service without waiting for the handler to return. Follow-up work
+    /// has 30 seconds and stops on server shutdown, not on client disconnect.
+    /// Persist important jobs before acknowledging them.
+    #[track_caller]
+    pub fn writer_route<P: Send + 'static, F>(
+        &mut self,
+        route: &Route<P>,
+        handler: impl Fn(Request<B>, P, Writer) -> F + Send + Sync + 'static,
+    ) -> &mut Endpoint<B>
+    where
+        F: Future<Output = Result<(), WriteError>> + Send + 'static,
+    {
+        let supervisor = self.supervisor.clone();
+        let handler = Arc::new(handler);
+        self.register(route, move |req, params| {
+            let handler = handler.clone();
+            Box::pin(
+                supervisor
+                    .clone()
+                    .dispatch(move |writer| handler(req, params, writer)),
+            )
+        })
+    }
+
+    #[track_caller]
+    fn register<P: 'static>(
+        &mut self,
+        route: &Route<P>,
+        handler: impl Fn(Request<B>, P) -> BoxFuture<Reply> + Send + Sync + 'static,
+    ) -> &mut Endpoint<B> {
+        let decode = route.codec.decode;
+        let handler = move |req, values: Vec<String>| -> BoxFuture<Reply> {
+            let Some(params) = decode(&values) else {
+                return Box::pin(std::future::ready(error(StatusCode::BAD_REQUEST)));
+            };
+            handler(req, params)
         };
         let (_, _, endpoint) = self.routes.push_mut((
             route.pattern.clone(),

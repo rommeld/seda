@@ -51,9 +51,17 @@ async fn links_both_rooms_and_rejects_unknown_paths() {
             "text/html; charset=utf-8"
         );
         let html = std::str::from_utf8(body).unwrap();
+        assert_eq!(html, super::room_html(42));
         assert!(html.contains("<title>Room 42</title>"));
         assert!(html.contains("<ol ") && html.contains("<li>Welcome to room 42!</li>"));
         assert!(html.contains("<fieldset disabled>"));
+
+        let unknown = get(address, "/rooms/999").await;
+        let (headers, body) = http_bytes::parse_response_header_easy(&unknown)
+            .unwrap()
+            .unwrap();
+        assert_eq!(headers.status().as_u16(), 404);
+        assert!(body.is_empty());
 
         let missing = get(address, "/m").await;
         let (headers, _) = http_bytes::parse_response_header_easy(&missing)

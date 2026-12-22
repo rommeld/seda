@@ -1,7 +1,5 @@
-use std::future::ready;
-
 use anyhow::{Context, Result};
-use http::{HeaderValue, Response, StatusCode, header::CONTENT_TYPE};
+use http::StatusCode;
 use seda::{App, AppBuilder, route};
 use tokio::net::TcpListener;
 
@@ -42,25 +40,14 @@ fn chat() -> Result<App> {
     }
     let list = format!("<!doctype html><title>Rooms</title><h1>Rooms</h1><ul>{links}</ul>");
     let mut builder = AppBuilder::new();
-    builder.route(&LIST, move |_, _| ready(html(list.clone())));
-    builder.route(&SHOW, |_, ShowParams { room }| async move {
+    builder.writer_route(&LIST, move |_, _, writer| writer.html(list.clone()));
+    builder.writer_route(&SHOW, |_, ShowParams { room }, writer| async move {
         if !ROOMS.contains(&room) {
-            let mut response = Response::default();
-            *response.status_mut() = StatusCode::NOT_FOUND;
-            return response;
+            return writer.text(StatusCode::NOT_FOUND, String::new()).await;
         }
-        html(room_html(room))
+        writer.html(room_html(room)).await
     });
     builder.build().context("failed to build chat routes")
-}
-
-fn html(body: String) -> Response<String> {
-    let mut response = Response::new(body);
-    response.headers_mut().insert(
-        CONTENT_TYPE,
-        HeaderValue::from_static("text/html; charset=utf-8"),
-    );
-    response
 }
 
 fn room_html(room: u64) -> String {

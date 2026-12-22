@@ -12,10 +12,12 @@ use hyper_util::{
 use tokio::{net::TcpListener, task::JoinSet};
 use tower_service::Service;
 
+use crate::supervisor::{SERVER, Supervisor};
+
 /// Serves HTTP/1 on an already-bound listener using a cloneable Tower service.
 ///
 /// Response bodies can stream data using Hyper's [`Body`] trait.
-/// When `stop` resolves, stops accepting and cancels and joins active connections.
+/// When `stop` resolves, cancels and joins active connections and Writer handlers.
 /// Accept failures are returned; connection failures are reported to stderr.
 pub async fn serve<S, B>(
     listener: TcpListener,
@@ -35,6 +37,7 @@ where
 {
     tokio::pin!(stop);
     let mut connections = JoinSet::new();
+    let handlers = Supervisor::default();
     let result = loop {
         tokio::select! {
             biased;
@@ -50,7 +53,7 @@ where
                     Err(error) => break Err(error),
                 };
                 let service = TowerToHyperService::new(service.clone());
-                connections.spawn(async move {
+                connections.spawn(SERVER.scope(handlers.clone(), async move {
                     let result = http1::Builder::new()
                         .timer(TokioTimer::new())
                         .serve_connection(TokioIo::new(socket), service)
@@ -58,12 +61,13 @@ where
                     if let Err(error) = result {
                         eprintln!("HTTP connection from {peer} failed: {error}");
                     }
-                });
+                }));
             }
         }
     };
 
     drop(listener);
     connections.shutdown().await;
+    handlers.shutdown().await;
     result
 }

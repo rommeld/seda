@@ -8,6 +8,12 @@
 !/.githooks/
 !/.githooks/pre-commit
 
+!/benchmarks/
+!/benchmarks/src/
+!/benchmarks/src/bin/
+!/benchmarks/src/**/*.rs
+!/benchmarks/baseline.md
+
 !/crates/
 !/crates/*/
 !/crates/*/src/

@@ -1,0 +1,227 @@
+use std::{future::pending, sync::Arc, time::Duration};
+
+use http::{Request, StatusCode};
+use http_body_util::BodyExt;
+use seda::{AppBuilder, HandlerExit, Prefix, WriteError, route};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, TcpStream},
+    sync::{Barrier, Notify, mpsc, oneshot},
+    time::{advance, timeout},
+};
+
+route!(SHOW, GET, "/rooms/{room}", { room: u64 });
+route!(SEND, POST, "/rooms/{room}/messages", { room: u64 });
+const LIMIT: Duration = Duration::from_secs(3);
+
+fn observe<B: Send + 'static>(app: &mut AppBuilder<B>) -> mpsc::UnboundedReceiver<HandlerExit> {
+    let (tx, rx) = mpsc::unbounded_channel();
+    app.on_handler_exit(move |exit| {
+        let _ = tx.send(exit);
+    });
+    rx
+}
+
+#[tokio::test]
+async fn dropping_a_pending_response_cancels_the_producer() {
+    let mut builder = AppBuilder::new();
+    let mut exits = observe(&mut builder);
+    let started = Arc::new(Notify::new());
+    let notify = started.clone();
+    let (alive, stopped) = oneshot::channel::<()>();
+    builder.writer_route(&SHOW, move |req, _, writer| {
+        let notify = notify.clone();
+        async move {
+            let _alive = req.into_body();
+            notify.notify_one();
+            pending::<()>().await;
+            writer.html(String::new()).await
+        }
+    });
+    let app = builder.build().unwrap();
+    let request = Request::get("/rooms/42").body(alive).unwrap();
+    timeout(LIMIT, async {
+        tokio::select! {
+            _ = app.dispatch(request) => panic!("a pending handler sent a response"),
+            _ = started.notified() => {}
+        }
+        assert_eq!(exits.recv().await, Some(HandlerExit::Cancelled));
+        assert!(stopped.await.is_err());
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn failed_and_missing_writes_do_not_hang_or_expose_errors() {
+    let mut builder = AppBuilder::new();
+    let mut exits = observe(&mut builder);
+    builder.writer_route(&SHOW, |_, params, writer| async move {
+        match params.room {
+            1 => writer.html("x".repeat(1_048_577)).await,
+            2 => Ok(()),
+            3 => panic!("private detail"),
+            4 => Err(WriteError::InvalidLine),
+            _ => {
+                let _ = writer.html("x".repeat(1_048_577)).await;
+                pending().await
+            }
+        }
+    });
+    let app = builder.build().unwrap();
+    for (room, exit) in [
+        (1, HandlerExit::Failed(WriteError::TooLarge)),
+        (2, HandlerExit::MissingReply),
+        (3, HandlerExit::Panicked),
+        (4, HandlerExit::Failed(WriteError::InvalidLine)),
+        (5, HandlerExit::Failed(WriteError::TooLarge)),
+    ] {
+        let request = Request::get(format!("/rooms/{room}")).body(()).unwrap();
+        let response = timeout(LIMIT, app.dispatch(request)).await.unwrap();
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        assert!(bytes.is_empty());
+        assert_eq!(timeout(LIMIT, exits.recv()).await.unwrap(), Some(exit));
+    }
+}
+
+#[tokio::test]
+async fn immediate_handler_failure_does_not_replace_a_committed_reply() {
+    let mut builder = AppBuilder::new();
+    let mut exits = observe(&mut builder);
+    builder.writer_route(&SEND, |_, _, writer| async move {
+        writer.text(StatusCode::ACCEPTED, "queued".into()).await?;
+        Err(WriteError::InvalidLine)
+    });
+    let app = builder.build().unwrap();
+    let request = Request::post("/rooms/42/messages").body(()).unwrap();
+    let response = timeout(LIMIT, app.dispatch(request)).await.unwrap();
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+    assert_eq!(
+        response.headers()["content-type"],
+        "text/plain; charset=utf-8"
+    );
+    assert_eq!(
+        response.into_body().collect().await.unwrap().to_bytes(),
+        "queued"
+    );
+    assert_eq!(
+        timeout(LIMIT, exits.recv()).await.unwrap(),
+        Some(HandlerExit::Failed(WriteError::InvalidLine))
+    );
+}
+
+#[tokio::test]
+async fn writer_routes_keep_decoding_middleware_and_head_metadata() {
+    let mut builder = AppBuilder::new();
+    let mut exits = observe(&mut builder);
+    builder.scope(Prefix::new("/rooms").unwrap(), |mut req, next| async move {
+        req.extensions_mut().insert("scope".to_owned());
+        next.run(req).await
+    });
+    builder
+        .writer_route(&SHOW, |req, params, writer| async move {
+            assert_eq!(req.extensions().get::<String>().unwrap(), "scope endpoint");
+            writer.html(params.room.to_string()).await
+        })
+        .middleware(|mut req, next| async move {
+            req.extensions_mut()
+                .get_mut::<String>()
+                .unwrap()
+                .push_str(" endpoint");
+            next.run(req).await
+        });
+    let app = builder.build().unwrap();
+    let bad = app
+        .dispatch(Request::get("/rooms/bad").body(()).unwrap())
+        .await;
+    assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
+    assert!(exits.try_recv().is_err());
+    let head = app
+        .dispatch(Request::head("/rooms/42").body(()).unwrap())
+        .await;
+    assert_eq!(head.status(), StatusCode::OK);
+    assert_eq!(head.headers()["content-type"], "text/html; charset=utf-8");
+    assert_eq!(head.headers()["content-length"], "2");
+    assert!(
+        head.into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .is_empty()
+    );
+    assert_eq!(exits.recv().await, Some(HandlerExit::Completed));
+}
+
+#[tokio::test(start_paused = true)]
+async fn deadline_begins_at_handoff_and_drops_the_work() {
+    let mut builder = AppBuilder::new();
+    let mut exits = observe(&mut builder);
+    builder.writer_route(&SEND, |req, _, writer| async move {
+        let _alive = req.into_body();
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        writer.text(StatusCode::ACCEPTED, "ok".into()).await?;
+        pending().await
+    });
+    let app = builder.build().unwrap();
+    let (alive, stopped) = oneshot::channel::<()>();
+    let request = Request::post("/rooms/42/messages").body(alive).unwrap();
+    let response = app.dispatch(request).await;
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+    drop(response);
+    advance(Duration::from_secs(29)).await;
+    assert!(exits.try_recv().is_err());
+    assert_eq!(
+        timeout(LIMIT, exits.recv()).await.unwrap(),
+        Some(HandlerExit::TimedOut)
+    );
+    assert!(stopped.await.is_err());
+}
+
+#[tokio::test]
+async fn server_owns_work_after_connection_close_and_joins_it_on_shutdown() {
+    timeout(LIMIT, async {
+        let mut builder = AppBuilder::new();
+        let mut exits = observe(&mut builder);
+        let release = Arc::new(Barrier::new(2));
+        let gate = release.clone();
+        builder.writer_route(&SEND, move |_, params, writer| {
+            let gate = gate.clone();
+            async move {
+                writer.text(StatusCode::ACCEPTED, format!("queued {}", params.room)).await?;
+                gate.wait().await;
+                Ok(())
+            }
+        });
+        let app = builder.build().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (stop, stopped) = oneshot::channel();
+        let server = tokio::spawn(seda::serve(listener, app.clone(), async {
+            stopped.await.unwrap();
+        }));
+
+        for finish in [true, false] {
+            let mut socket = TcpStream::connect(address).await.unwrap();
+            socket.write_all(b"POST /rooms/42/messages HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await.unwrap();
+            let mut reply = String::new();
+            socket.read_to_string(&mut reply).await.unwrap();
+            let (headers, body) = reply.split_once("\r\n\r\n").unwrap();
+            assert!(headers.starts_with("HTTP/1.1 202 "));
+            assert!(headers.contains("content-type: text/plain; charset=utf-8"));
+            assert_eq!(body, "queued 42");
+            drop(socket);
+            assert!(exits.try_recv().is_err());
+            if finish {
+                release.wait().await;
+                assert_eq!(exits.recv().await, Some(HandlerExit::Completed));
+            }
+        }
+        stop.send(()).unwrap();
+        server.await.unwrap().unwrap();
+        assert_eq!(exits.try_recv().unwrap(), HandlerExit::Shutdown);
+    })
+    .await
+    .unwrap();
+}

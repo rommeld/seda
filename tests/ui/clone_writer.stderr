@@ -1,0 +1,5 @@
+error[E0599]: no method named `clone` found for struct `Writer` in the current scope
+ --> tests/ui/clone_writer.rs:4:20
+  |
+4 |     let _ = writer.clone();
+  |                    ^^^^^ method not found in `Writer`

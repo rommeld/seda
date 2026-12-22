@@ -1,0 +1,13 @@
+[package]
+name = "seda-writer"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+http = "1"
+thiserror.workspace = true
+tokio = { version = "1", features = ["sync"] }
