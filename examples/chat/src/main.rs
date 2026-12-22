@@ -1,10 +1,14 @@
+use std::sync::Arc;
+
 use anyhow::{Context, Result};
 use http::StatusCode;
 use seda::{App, AppBuilder, Codec, Method, Prefix, Route, WriteError, Writer, input, route};
-use std::sync::Arc;
 use tokio::net::TcpListener;
 use tower_layer::Layer as _;
 
+use repository::{Repository, Room};
+
+mod repository;
 mod request_id;
 #[cfg(test)]
 mod tests;
@@ -37,7 +41,10 @@ async fn main() -> Result<()> {
 }
 
 fn chat() -> Result<App> {
-    build_chat([42, 43], preview_route("/rooms/{room}/preview")?)
+    build_chat(
+        repository::fixtures(),
+        preview_route("/rooms/{room}/preview")?,
+    )
 }
 
 fn preview_route(path: &'static str) -> Result<Route<PreviewParams>, seda::PathError> {
@@ -63,15 +70,14 @@ fn encode_preview(params: &PreviewParams) -> Vec<String> {
 
 #[derive(Clone)]
 struct Rooms {
-    repository: Arc<Vec<views::Room>>,
+    repository: Repository,
     preview: Arc<Route<PreviewParams>>,
 }
 
 impl Rooms {
-    fn room(&self, id: u64) -> Result<&views::Room, WriteError> {
+    fn room(&self, id: u64) -> Result<&Room, WriteError> {
         self.repository
-            .iter()
-            .find(|room| room.id == id)
+            .room(id)
             .ok_or(WriteError::Public(StatusCode::NOT_FOUND))
     }
 
@@ -91,9 +97,9 @@ impl Rooms {
     }
 }
 
-fn build_chat(ids: impl IntoIterator<Item = u64>, preview: Route<PreviewParams>) -> Result<App> {
+fn build_chat(repository: Repository, preview: Route<PreviewParams>) -> Result<App> {
     let rooms = Rooms {
-        repository: Arc::new(ids.into_iter().map(views::Room::fixture).collect()),
+        repository,
         preview: Arc::new(preview),
     };
     let mut builder = AppBuilder::new();
@@ -111,6 +117,7 @@ fn build_chat(ids: impl IntoIterator<Item = u64>, preview: Route<PreviewParams>)
         async move {
             let links = rooms
                 .repository
+                .rooms()
                 .iter()
                 .map(|room| {
                     SHOW.href(&ShowParams { room: room.id })

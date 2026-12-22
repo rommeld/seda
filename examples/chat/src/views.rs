@@ -1,19 +1,13 @@
 use maud::{DOCTYPE, html};
 use seda::{Action, Html};
 
+use crate::repository::{Room, State};
+
 #[derive(Default, serde::Deserialize)]
 pub struct Draft {
     pub message: String,
     #[serde(default)]
     pub agent_id: Vec<u64>,
-}
-
-#[derive(Clone, Copy)]
-pub enum State {
-    Queued,
-    Streaming,
-    Complete,
-    Failed,
 }
 
 impl State {
@@ -24,44 +18,6 @@ impl State {
             Self::Complete => "Complete",
             Self::Failed => "Failed",
         }
-    }
-}
-
-pub struct Message {
-    pub sequence: u64,
-    pub author: &'static str,
-    pub body: String,
-    pub state: State,
-}
-
-pub struct Room {
-    pub id: u64,
-    pub messages: Vec<Message>,
-}
-
-impl Room {
-    pub fn fixture(id: u64) -> Self {
-        let mut messages = vec![Message {
-            sequence: 1,
-            author: "System",
-            body: format!("Welcome to room {id}!"),
-            state: State::Complete,
-        }];
-        if id == 43 {
-            for (sequence, state) in [
-                (2, State::Queued),
-                (3, State::Streaming),
-                (4, State::Failed),
-            ] {
-                messages.push(Message {
-                    sequence,
-                    author: "Fixture agent",
-                    body: "Example message".into(),
-                    state,
-                });
-            }
-        }
-        Self { id, messages }
     }
 }
 

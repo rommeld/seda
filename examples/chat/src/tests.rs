@@ -17,7 +17,10 @@ use tokio::{
 use tower_layer::Layer as _;
 use tower_service::Service;
 
-use super::chat;
+use super::{
+    build_chat, chat, preview_route,
+    repository::{self, Message, Repository, Room, State},
+};
 
 #[tokio::test]
 async fn links_both_rooms_and_rejects_unknown_paths() {
@@ -89,6 +92,91 @@ async fn links_both_rooms_and_rejects_unknown_paths() {
     })
     .await
     .expect("the chat server did not respond and stop in time");
+}
+
+#[tokio::test]
+async fn concurrent_rooms_use_the_repository_injected_into_each_app() {
+    timeout(Duration::from_secs(5), async {
+        async fn serve_fixtures(
+            id: u64,
+            message: &str,
+        ) -> (
+            SocketAddr,
+            oneshot::Sender<()>,
+            tokio::task::JoinHandle<std::io::Result<()>>,
+        ) {
+            let repository = Repository::new(vec![
+                Room {
+                    id: 42,
+                    messages: vec![Message {
+                        sequence: 1,
+                        author: "System",
+                        body: message.into(),
+                        state: State::Complete,
+                    }],
+                },
+                Room {
+                    id,
+                    messages: vec![],
+                },
+            ]);
+            let app =
+                build_chat(repository, preview_route("/rooms/{room}/preview").unwrap()).unwrap();
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let (stop, stopped) = oneshot::channel();
+            let server = tokio::spawn(seda::serve(listener, app, async { stopped.await.unwrap() }));
+            (address, stop, server)
+        }
+
+        let (left, stop_left, left_server) = serve_fixtures(101, "Welcome to the left app").await;
+        let (right, stop_right, right_server) =
+            serve_fixtures(202, "Welcome to the right app").await;
+        for (address, own_room, other_room, message) in [
+            (left, 101, 202, "Welcome to the left app"),
+            (right, 202, 101, "Welcome to the right app"),
+        ] {
+            let (list, first, second) = tokio::join!(
+                get(address, "/rooms"),
+                get(address, "/rooms/42"),
+                get(address, "/rooms/42")
+            );
+            let (head, body) = http_bytes::parse_response_header_easy(&list)
+                .unwrap()
+                .unwrap();
+            assert_eq!(head.status().as_u16(), 200);
+            let dom = Dom::parse_document(std::str::from_utf8(body).unwrap());
+            let links: Vec<_> = dom
+                .select(&selector("a"))
+                .filter_map(|link| link.attr("href"))
+                .collect();
+            assert_eq!(links, ["/rooms/42", &format!("/rooms/{own_room}")]);
+            for response in [first, second] {
+                let (head, body) = http_bytes::parse_response_header_easy(&response)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(head.status().as_u16(), 200);
+                let dom = Dom::parse_document(std::str::from_utf8(body).unwrap());
+                assert_eq!(text(&dom, "#message-42-1 p"), message);
+            }
+            for (path, status) in [
+                (format!("/rooms/{other_room}"), 404),
+                ("/rooms/invalid".into(), 400),
+            ] {
+                let response = get(address, &path).await;
+                let (head, _) = http_bytes::parse_response_header_easy(&response)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(head.status().as_u16(), status);
+            }
+        }
+        stop_left.send(()).unwrap();
+        stop_right.send(()).unwrap();
+        left_server.await.unwrap().unwrap();
+        right_server.await.unwrap().unwrap();
+    })
+    .await
+    .unwrap();
 }
 
 #[tokio::test]
@@ -200,9 +288,9 @@ async fn post(
 #[tokio::test]
 async fn preview_uses_the_rendered_action_and_keeps_drafts_request_local() {
     timeout(Duration::from_secs(5), async {
-        let app = super::build_chat(
-            [42, 43],
-            super::preview_route("/rooms/{room}/try-preview").unwrap(),
+        let app = build_chat(
+            repository::fixtures(),
+            preview_route("/rooms/{room}/try-preview").unwrap(),
         )
         .unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -318,16 +406,16 @@ async fn preview_uses_the_rendered_action_and_keeps_drafts_request_local() {
 
 #[test]
 fn room_view_renders_from_fixtures_without_http() {
-    let room = super::views::Room {
+    let room = Room {
         id: 8,
-        messages: vec![super::views::Message {
+        messages: vec![Message {
             sequence: 1,
             author: "<label>",
             body: "line 1\n<svg data-on:load=bad>".into(),
-            state: super::views::State::Failed,
+            state: State::Failed,
         }],
     };
-    let action = super::preview_route("/rooms/{room}/preview")
+    let action = preview_route("/rooms/{room}/preview")
         .unwrap()
         .action(&super::PreviewParams { room: 8 })
         .unwrap();
