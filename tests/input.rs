@@ -320,6 +320,13 @@ async fn multipart_rejects_missing_names_and_conflicting_dispositions() {
     for headers in [
         "Content-Disposition: form-data; filename=\"sample name=April report.txt\"",
         "Content-Disposition: form-data; filename=\"note; name=April\"",
+        "Content-Disposition: form-data; name=; filename=\"report.txt\"",
+        "Content-Disposition: form-data; name=\"document\"; filename=\"report.txt",
+        "Content-Disposition: form-data; name=\"document\"; filename=",
+        "Content-Disposition: form-data; name=\"document\"; filename=April report.txt",
+        "Content-Disposition: form-data; name=\"document\"; name=\"caption\"",
+        "Content-Disposition: form-data; name=\"caption\"; NAME=\"document\"",
+        "Content-Disposition: form-data; name=\"document\"; filename=report.txt; FILENAME=other.txt",
         "Content-Disposition: attachment; name=wrong\r\ncontent-disposition: form-data; name=document",
         "Content-Disposition: form-data; name=document\r\ncontent-disposition: attachment; name=wrong",
         "Content-Disposition: form-data; name=document\r\ncontent-disposition: form-data; name=other",
@@ -344,6 +351,39 @@ async fn multipart_rejects_missing_names_and_conflicting_dispositions() {
             );
             assert_eq!(scratch.path().read_dir().unwrap().count(), 0);
         }
+    }
+}
+
+#[tokio::test]
+async fn multipart_preserves_quoted_empty_values_and_repeated_fields() {
+    let scratch = tempfile::tempdir().unwrap();
+    for (disposition, name, filename) in [
+        (r#"form-data; name=""; filename="""#, "", Some("")),
+        (
+            r#"form-data; name=valid; filename="quoted\"; report.txt""#,
+            "valid",
+            Some("quoted\"; report.txt"),
+        ),
+        ("form-data; name=valid", "valid", None),
+    ] {
+        let data = two_parts(&format!("Content-Disposition: {disposition}"));
+        let upload = input::multipart(
+            request(MULTIPART, data.as_bytes(), 1),
+            scratch.path(),
+            UploadLimits {
+                parts: 2,
+                part_bytes: 16,
+                total_bytes: data.len(),
+            },
+        )
+        .await
+        .unwrap();
+        let [first, second] = upload.parts() else {
+            panic!("expected two parts")
+        };
+        assert_eq!(first.name, "valid");
+        assert_eq!(second.name, name);
+        assert_eq!(second.filename.as_deref(), filename);
     }
 }
 

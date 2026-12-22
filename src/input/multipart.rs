@@ -1,6 +1,9 @@
-use std::path::Path;
+use std::{collections::HashSet, path::Path};
 
-use http::{HeaderMap, Request, header::CONTENT_TYPE};
+use http::{
+    HeaderMap, Request,
+    header::{CONTENT_DISPOSITION, CONTENT_TYPE},
+};
 use http_body_util::BodyExt;
 use hyper::body::{Body, Bytes};
 use tempfile::TempDir;
@@ -71,6 +74,7 @@ where
     let dir = tempfile::tempdir_in(scratch).map_err(|_| InputError::Storage)?;
     let mut parts = Vec::new();
     while let Some(mut field) = parser.next_field().await.map_err(parse_error)? {
+        validate_disposition(field.headers())?;
         let name = field.name().ok_or(InputError::Invalid)?.to_owned();
         let filename = field.file_name().map(str::to_owned);
         let path = dir.path().join(parts.len().to_string());
@@ -96,6 +100,60 @@ where
         });
     }
     Ok(Uploads { dir, parts })
+}
+
+fn validate_disposition(headers: &HeaderMap) -> Result<(), InputError> {
+    let value = headers
+        .get(CONTENT_DISPOSITION)
+        .ok_or(InputError::Invalid)?;
+    let (kind, mut rest) = take_token(value.as_bytes().trim_ascii_start());
+    if !kind.eq_ignore_ascii_case(b"form-data") {
+        return Err(InputError::Invalid);
+    }
+    let mut keys = HashSet::new();
+    rest = rest.trim_ascii_start();
+    while !rest.is_empty() {
+        let parameters = rest.strip_prefix(b";").ok_or(InputError::Invalid)?;
+        let (key, after_key) = take_token(parameters.trim_ascii_start());
+        if key.is_empty() || !keys.insert(key.to_ascii_lowercase()) {
+            return Err(InputError::Invalid);
+        }
+        let value = after_key
+            .trim_ascii_start()
+            .strip_prefix(b"=")
+            .ok_or(InputError::Invalid)?;
+        let value = value.trim_ascii_start();
+        rest = if let Some(quoted) = value.strip_prefix(b"\"") {
+            after_quoted_value(quoted).ok_or(InputError::Invalid)?
+        } else {
+            let (token, tail) = take_token(value);
+            if token.is_empty() {
+                return Err(InputError::Invalid);
+            }
+            tail
+        };
+        rest = rest.trim_ascii_start();
+    }
+    Ok(())
+}
+
+fn take_token(bytes: &[u8]) -> (&[u8], &[u8]) {
+    let end = bytes
+        .iter()
+        .position(|byte| !(b'!'..=b'~').contains(byte) || b"()<>@,;:\\\"/[]?=".contains(byte))
+        .unwrap_or(bytes.len());
+    bytes.split_at(end)
+}
+
+fn after_quoted_value(mut bytes: &[u8]) -> Option<&[u8]> {
+    loop {
+        match bytes {
+            [b'"', tail @ ..] => return Some(tail),
+            [b'\\', _, tail @ ..] => bytes = tail,
+            [b'\\'] | [] => return None,
+            [_, tail @ ..] => bytes = tail,
+        }
+    }
 }
 
 fn boundary(headers: &HeaderMap) -> Result<String, InputError> {
