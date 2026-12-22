@@ -282,6 +282,77 @@ async fn invalid_multipart_parameters_and_disposition_are_bad_requests() {
     }
 }
 
+#[tokio::test]
+async fn multipart_uses_the_named_parameter_in_either_order() {
+    let scratch = tempfile::tempdir().unwrap();
+    for disposition in [
+        r#"form-data; name="document"; filename="sample name=April report.txt""#,
+        r#"form-data; filename="sample name=April report.txt"; name="document""#,
+        r#"FORM-DATA; FILENAME="sample name=April report.txt"; NAME="document""#,
+    ] {
+        let data = two_parts(&format!("Content-Disposition: {disposition}"));
+        for chunk in [1, 3, data.len()] {
+            let upload = input::multipart(
+                request(MULTIPART, data.as_bytes(), chunk),
+                scratch.path(),
+                UploadLimits {
+                    parts: 2,
+                    part_bytes: 16,
+                    total_bytes: data.len(),
+                },
+            )
+            .await
+            .unwrap();
+            let parts = upload.parts();
+            assert_eq!(parts[0].name, "valid");
+            assert_eq!(parts[1].name, "document", "{disposition}");
+            assert_eq!(
+                parts[1].filename.as_deref(),
+                Some("sample name=April report.txt")
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn multipart_rejects_missing_names_and_conflicting_dispositions() {
+    let scratch = tempfile::tempdir().unwrap();
+    for headers in [
+        "Content-Disposition: form-data; filename=\"sample name=April report.txt\"",
+        "Content-Disposition: form-data; filename=\"note; name=April\"",
+        "Content-Disposition: attachment; name=wrong\r\ncontent-disposition: form-data; name=document",
+        "Content-Disposition: form-data; name=document\r\ncontent-disposition: attachment; name=wrong",
+        "Content-Disposition: form-data; name=document\r\ncontent-disposition: form-data; name=other",
+    ] {
+        let data = two_parts(headers);
+        for chunk in [1, 3, data.len()] {
+            let err = input::multipart(
+                request(MULTIPART, data.as_bytes(), chunk),
+                scratch.path(),
+                UploadLimits {
+                    parts: 2,
+                    part_bytes: 16,
+                    total_bytes: data.len(),
+                },
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(err, InputError::Invalid, "{headers}");
+            assert_eq!(
+                WriteError::from(err),
+                WriteError::Public(StatusCode::BAD_REQUEST)
+            );
+            assert_eq!(scratch.path().read_dir().unwrap().count(), 0);
+        }
+    }
+}
+
+fn two_parts(headers: &str) -> String {
+    format!(
+        "--example\r\nContent-Disposition: form-data; name=valid\r\n\r\nfirst\r\n--example\r\n{headers}\r\n\r\nsecond\r\n--example--\r\n"
+    )
+}
+
 fn upload_data() -> Vec<u8> {
     b"--example\r\nContent-Disposition: form-data; name=\"files\"; filename=\"draft.txt\"\r\n\r\nalpha\r\n--example\r\nContent-Disposition: form-data; name=\"files\"; filename=\"other.txt\"\r\n\r\nbravo\r\n--example--\r\n".to_vec()
 }
