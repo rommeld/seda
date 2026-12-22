@@ -12,3 +12,6 @@ if [ "${CUPEL_DENY_COMMENTS:-0}" = 1 ]; then
 fi
 no-new-comments --staged --deny-blanket-allows "$@"
 cargo fmt --all --check
+cargo deny check advisories bans sources
+cargo audit
+cargo clippy --workspace --all-targets -- -D warnings
