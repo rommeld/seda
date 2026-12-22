@@ -2,6 +2,7 @@
 
 mod app;
 mod http;
+pub mod input;
 mod route;
 mod supervisor;
 

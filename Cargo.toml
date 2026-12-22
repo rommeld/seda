@@ -6,6 +6,7 @@ resolver = "3"
 unwrap_used = "deny"
 
 [workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
 thiserror = "2"
 
 [package]
@@ -18,16 +19,24 @@ publish = false
 workspace = true
 
 [dependencies]
+futures-core = "0.3"
 http = "1"
 http-body-util = "0.1"
 hyper = { version = "1", features = ["http1", "server"] }
 hyper-util = { version = "0.1.22", features = ["service", "tokio"] }
 matchit = "0.9.2"
+mime = "0.3"
+multer = "3"
+percent-encoding = "2"
 seda-macros = { path = "crates/seda-macros" }
 seda-path = { path = "crates/seda-path" }
 seda-writer = { path = "crates/seda-writer" }
+serde.workspace = true
+serde_html_form = "0.4"
+serde_json = "1"
+tempfile = "3"
 thiserror.workspace = true
-tokio = { version = "1", features = ["macros", "net", "rt", "sync", "time"] }
+tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "rt", "sync", "time"] }
 tower-service = "0.3"
 
 [dev-dependencies]

@@ -1,0 +1,296 @@
+use std::{
+    convert::Infallible,
+    future::{Future, poll_fn},
+    pin::Pin,
+    task::{Context, Poll},
+};
+
+use http::{Request, StatusCode};
+use hyper::body::{Body, Bytes, Frame};
+use seda::{
+    WriteError,
+    input::{self, FormLimits, InputError, UploadLimits},
+};
+use serde::Deserialize;
+use tokio::io::AsyncReadExt;
+
+struct Frames(std::vec::IntoIter<Bytes>, bool);
+
+impl Body for Frames {
+    type Data = Bytes;
+    type Error = Infallible;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        _: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, Infallible>>> {
+        match self.0.next() {
+            Some(data) => Poll::Ready(Some(Ok(Frame::data(data)))),
+            None if self.1 => Poll::Pending,
+            None => Poll::Ready(None),
+        }
+    }
+}
+
+fn request(media: &str, data: &[u8], chunk: usize) -> Request<Frames> {
+    let frames: Vec<_> = data.chunks(chunk).map(Bytes::copy_from_slice).collect();
+    Request::post("/?name=A%2BB+%E9%9B%AA")
+        .header("content-type", media)
+        .body(Frames(frames.into_iter(), false))
+        .unwrap()
+}
+
+#[derive(Debug, Deserialize, PartialEq)]
+struct Draft {
+    message: String,
+    #[serde(default)]
+    agent_id: Vec<u64>,
+}
+
+#[tokio::test]
+async fn form_checks_bytes_and_field_count_independently() {
+    const MEDIA: &str = "application/x-www-form-urlencoded; charset=UTF-8";
+    let data = b"message=+%E9%9B%AA%0D%0A+&agent_id=2&agent_id=7";
+    let limits = FormLimits {
+        bytes: data.len(),
+        fields: 3,
+    };
+    let read = |limits| input::form::<Draft, _>(request(MEDIA, data, 3), limits);
+    assert_eq!(
+        read(limits).await.unwrap(),
+        Draft {
+            message: " 雪\r\n ".into(),
+            agent_id: vec![2, 7]
+        }
+    );
+    assert_eq!(
+        read(FormLimits {
+            bytes: data.len() - 1,
+            ..limits
+        })
+        .await
+        .unwrap_err(),
+        InputError::Limit
+    );
+    assert_eq!(
+        read(FormLimits {
+            fields: 2,
+            ..limits
+        })
+        .await
+        .unwrap_err(),
+        InputError::Limit
+    );
+    for data in [
+        "message=a&message=b",
+        "message=%ZZ",
+        "message=%",
+        "message=%FF",
+        "message=a&agent_id=no",
+    ] {
+        assert_eq!(
+            input::form::<Draft, _>(request(MEDIA, data.as_bytes(), 2), FormLimits::default())
+                .await
+                .unwrap_err(),
+            InputError::Invalid,
+            "{data}"
+        );
+    }
+    let mut unsupported = request("text/plain", b"", 1);
+    unsupported.body_mut().1 = true;
+    assert_eq!(
+        input::form::<Draft, _>(unsupported, limits)
+            .await
+            .unwrap_err(),
+        InputError::Media
+    );
+    assert_eq!(
+        WriteError::from(InputError::Media),
+        WriteError::Public(StatusCode::UNSUPPORTED_MEDIA_TYPE)
+    );
+}
+
+#[derive(Debug, Deserialize, PartialEq)]
+struct Query {
+    name: String,
+}
+
+#[derive(Debug, Deserialize, PartialEq)]
+struct Nested {
+    values: Vec<Query>,
+}
+
+#[tokio::test]
+async fn query_and_json_can_read_the_same_request_once() {
+    let data = r#"{"values":[{"name":"雪"}]}"#.as_bytes();
+    let req = request("application/json", data, 2);
+    assert_eq!(input::query::<Query>(req.uri()).unwrap().name, "A+B 雪");
+    assert_eq!(
+        input::json::<Nested, _>(req, data.len())
+            .await
+            .unwrap()
+            .values[0]
+            .name,
+        "雪"
+    );
+    for uri in ["/?name=%C3", "/?name=%GG", "/?name=a&name=b"] {
+        assert_eq!(
+            input::query::<Query>(&uri.parse().unwrap()).unwrap_err(),
+            InputError::Invalid
+        );
+    }
+    let result =
+        input::json::<Nested, _>(request("application/json", data, 2), data.len() - 1).await;
+    assert_eq!(result.unwrap_err(), InputError::Limit);
+    for bad in [&b"{"[..], &b"{\"values\":0}"[..]] {
+        assert_eq!(
+            input::json::<Nested, _>(request("application/json", bad, 1), 128)
+                .await
+                .unwrap_err(),
+            InputError::Invalid
+        );
+    }
+    let mut req = request("text/plain", b"", 1);
+    req.body_mut().1 = true;
+    assert_eq!(
+        input::json::<Nested, _>(req, 128).await.unwrap_err(),
+        InputError::Media
+    );
+}
+
+const MULTIPART: &str = "multipart/form-data; boundary=example";
+
+fn upload_data() -> Vec<u8> {
+    b"--example\r\nContent-Disposition: form-data; name=\"files\"; filename=\"draft.txt\"\r\n\r\nalpha\r\n--example\r\nContent-Disposition: form-data; name=\"files\"; filename=\"other.txt\"\r\n\r\nbravo\r\n--example--\r\n".to_vec()
+}
+
+#[tokio::test]
+async fn upload_checks_part_count_part_size_and_actual_total() {
+    let scratch = tempfile::tempdir().unwrap();
+    let data = upload_data();
+    let limits = UploadLimits {
+        parts: 2,
+        part_bytes: 5,
+        total_bytes: data.len(),
+    };
+    let read = |limits| input::multipart(request(MULTIPART, &data, 3), scratch.path(), limits);
+    let files = read(limits).await.unwrap();
+    assert_eq!(files.parts()[0].filename.as_deref(), Some("draft.txt"));
+    assert_eq!(files.parts()[1].bytes, 5);
+    let mut contents = String::new();
+    files
+        .open(0)
+        .await
+        .unwrap()
+        .read_to_string(&mut contents)
+        .await
+        .unwrap();
+    assert_eq!(contents, "alpha");
+    drop(files);
+    for limit in [
+        UploadLimits { parts: 1, ..limits },
+        UploadLimits {
+            part_bytes: 4,
+            ..limits
+        },
+        UploadLimits {
+            total_bytes: data.len() - 1,
+            ..limits
+        },
+    ] {
+        assert_eq!(read(limit).await.unwrap_err(), InputError::Limit);
+        assert_eq!(scratch.path().read_dir().unwrap().count(), 0);
+    }
+    assert_eq!(
+        input::multipart(request("text/plain", &data, 3), scratch.path(), limits)
+            .await
+            .unwrap_err(),
+        InputError::Media
+    );
+    for (media, data) in [
+        ("multipart/form-data", data.as_slice()),
+        (MULTIPART, &data[..data.len() - 16]),
+    ] {
+        assert_eq!(
+            input::multipart(request(media, data, 3), scratch.path(), limits)
+                .await
+                .unwrap_err(),
+            InputError::Invalid
+        );
+        assert_eq!(scratch.path().read_dir().unwrap().count(), 0);
+    }
+}
+
+#[tokio::test]
+async fn large_parts_stream_but_metadata_cannot_grow_without_progress() {
+    let scratch = tempfile::tempdir().unwrap();
+    let data = format!(
+        "--example\r\nContent-Disposition: form-data; name=\"files\"; filename=\"draft.txt\"\r\n\r\n{}\r\n--example--\r\n",
+        "x".repeat(128 * 1024)
+    );
+    let limits = UploadLimits {
+        parts: 1,
+        part_bytes: 128 * 1024,
+        total_bytes: 256 * 1024,
+    };
+    let files = input::multipart(
+        request(MULTIPART, data.as_bytes(), data.len()),
+        scratch.path(),
+        limits,
+    )
+    .await
+    .unwrap();
+    assert_eq!(files.parts()[0].bytes, 128 * 1024);
+    drop(files);
+    let no_progress = format!("--example\r\nX-Header: {}", "x".repeat(80 * 1024));
+    assert_eq!(
+        input::multipart(
+            request(MULTIPART, no_progress.as_bytes(), 4096),
+            scratch.path(),
+            limits
+        )
+        .await
+        .unwrap_err(),
+        InputError::Limit
+    );
+    assert_eq!(scratch.path().read_dir().unwrap().count(), 0);
+}
+
+#[tokio::test]
+async fn dropping_a_pending_upload_deletes_parts() {
+    let scratch = tempfile::tempdir().unwrap();
+    let data = upload_data();
+    let mut req = request(MULTIPART, &data[..data.len() - 16], 3);
+    req.body_mut().1 = true;
+    let mut upload = Box::pin(input::multipart(
+        req,
+        scratch.path(),
+        UploadLimits {
+            parts: 2,
+            part_bytes: 128,
+            total_bytes: 1024,
+        },
+    ));
+    tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        poll_fn(|cx| {
+            assert!(upload.as_mut().poll(cx).is_pending());
+            if scratch
+                .path()
+                .read_dir()
+                .unwrap()
+                .flatten()
+                .any(|entry| entry.path().join("0").is_file())
+            {
+                Poll::Ready(())
+            } else {
+                cx.waker().wake_by_ref();
+                Poll::Pending
+            }
+        }),
+    )
+    .await
+    .unwrap();
+    drop(upload);
+    assert_eq!(scratch.path().read_dir().unwrap().count(), 0);
+}

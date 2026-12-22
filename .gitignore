@@ -31,6 +31,8 @@
 !examples/chat/Cargo.toml
 
 !src/
+!src/input/
+!src/input/*.rs
 !src/http/
 !src/http/**.rs
 !src/**.rs
