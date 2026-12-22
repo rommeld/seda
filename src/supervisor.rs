@@ -1,5 +1,5 @@
 use std::{
-    future::poll_fn,
+    future::{pending, poll_fn},
     panic::{AssertUnwindSafe, catch_unwind},
     pin::Pin,
     sync::{Arc, Mutex, OnceLock},
@@ -11,8 +11,8 @@ use http::{Response, StatusCode};
 use http_body_util::BodyExt;
 use hyper::body::{Bytes, Frame};
 use seda_writer::{
-    Body, Commit, Events, HandoffError, IncompleteStream, LiveLimits, WriteError, Writer,
-    short_exchange, supervised,
+    Body, Commit, Events, HandoffError, IncompleteStream, LiveLimits, ResponseSeal, WriteError,
+    Writer, short_exchange, supervised,
 };
 use tokio::{sync::oneshot, task::JoinSet, time::timeout};
 
@@ -43,6 +43,11 @@ pub(crate) struct Supervisor {
 struct Tasks {
     running: JoinSet<()>,
     stopped: bool,
+}
+
+pub(crate) struct RequestScope {
+    pub server: Option<Supervisor>,
+    pub cancelled: Option<oneshot::Receiver<()>>,
 }
 
 tokio::task_local! {
@@ -76,19 +81,23 @@ impl Supervisor {
 
     pub async fn short<F>(
         self,
-        server: Option<Self>,
+        scope: RequestScope,
         start: impl FnOnce(Writer) -> F + Send + 'static,
     ) -> Response<ResponseBody>
     where
         F: Future<Output = Result<(), WriteError>> + Send + 'static,
     {
-        let (mut head, writer) = short_exchange();
+        if scope.cancelled.is_some() {
+            return self.supervised(scope, None, start).await;
+        }
         let mut report = Report {
             observer: self.observer.get().cloned(),
             done: None,
+            seal: None,
             status: None,
             exit: HandlerExit::Cancelled,
         };
+        let (mut head, writer) = short_exchange();
         let mut handler = Box::pin(guarded(async move { start(writer).await }));
         let (response, exit) = tokio::select! {
             biased;
@@ -122,7 +131,7 @@ impl Supervisor {
             Poll::Pending => {
                 report.exit = HandlerExit::Shutdown;
                 let work = timeout(FOLLOW_UP, handler);
-                server.as_ref().unwrap_or(&self).spawn(async move {
+                scope.server.as_ref().unwrap_or(&self).spawn(async move {
                     report.exit = work.await.unwrap_or(HandlerExit::TimedOut);
                     drop(report);
                 });
@@ -136,32 +145,46 @@ impl Supervisor {
         })
     }
 
-    pub async fn live<F>(
+    pub async fn supervised<F>(
         self,
-        server: Option<Self>,
-        live: LiveLimits,
+        scope: RequestScope,
+        live: Option<LiveLimits>,
         start: impl FnOnce(Writer) -> F + Send + 'static,
     ) -> Response<ResponseBody>
     where
         F: Future<Output = Result<(), WriteError>> + Send + 'static,
     {
-        let Some(producer) = live.producer() else {
-            return failure(HandlerExit::Failed(WriteError::Busy));
+        let producer = if let Some(limits) = &live {
+            let Some(producer) = limits.producer() else {
+                return failure(HandlerExit::Failed(WriteError::Busy));
+            };
+            Some(producer)
+        } else {
+            None
         };
-        let (mut head, writer, committed) = supervised(live);
+        let (mut head, writer, seal, committed) = supervised(live);
         let (guard, cancelled) = oneshot::channel();
         let (done, outcome) = oneshot::channel();
         let mut outcome = LiveOutcome::Pending(outcome);
         let report = Report {
             observer: self.observer.get().cloned(),
             done: Some(done),
+            seal: Some(seal.clone()),
             status: None,
             exit: HandlerExit::Shutdown,
         };
-        server.as_ref().unwrap_or(&self).spawn(async move {
+        scope.server.as_ref().unwrap_or(&self).spawn(async move {
             let mut report = report;
             let handler = async move { start(writer).await };
-            report.exit = supervise(handler, committed, cancelled, &mut report.status).await;
+            report.exit = supervise(
+                handler,
+                committed,
+                seal,
+                cancelled,
+                scope.cancelled,
+                &mut report.status,
+            )
+            .await;
             drop(producer);
         });
 
@@ -284,7 +307,9 @@ async fn guarded(handler: impl Future<Output = Result<(), WriteError>>) -> Handl
 async fn supervise(
     handler: impl Future<Output = Result<(), WriteError>>,
     mut committed: oneshot::Receiver<Result<Commit, WriteError>>,
+    seal: ResponseSeal,
     mut cancelled: oneshot::Receiver<()>,
+    mut request_cancelled: Option<oneshot::Receiver<()>>,
     status: &mut Option<StatusCode>,
 ) -> HandlerExit {
     let guarded = guarded(handler);
@@ -296,14 +321,23 @@ async fn supervise(
             Err(_) => {
                 let exit = tokio::select! {
                     biased;
-                    _ = &mut cancelled => HandlerExit::Cancelled,
+                    _ = before_handoff_cancelled(&mut cancelled, &mut request_cancelled) => HandlerExit::Cancelled,
                     exit = &mut guarded => exit,
                 };
                 (None, Some(exit))
             }
         },
-        _ = &mut cancelled => return HandlerExit::Cancelled,
-        exit = &mut guarded => (committed.try_recv().ok(), Some(exit)),
+        body_dropped = before_handoff_cancelled(&mut cancelled, &mut request_cancelled) => {
+            seal.close();
+            match committed.try_recv() {
+                Ok(Ok(commit)) if !body_dropped || matches!(commit, Commit::Full(_)) => (Some(Ok(commit)), None),
+                _ => return HandlerExit::Cancelled,
+            }
+        },
+        exit = &mut guarded => {
+            seal.close();
+            (committed.try_recv().ok(), Some(exit))
+        },
     };
     match commit {
         None => exit
@@ -346,15 +380,35 @@ async fn supervise(
     }
 }
 
+async fn before_handoff_cancelled(
+    cancelled: &mut oneshot::Receiver<()>,
+    request: &mut Option<oneshot::Receiver<()>>,
+) -> bool {
+    tokio::select! {
+        biased;
+        _ = cancelled => true,
+        _ = async {
+            match request {
+                Some(request) => { let _ = request.await; }
+                None => pending().await,
+            }
+        } => false,
+    }
+}
+
 struct Report {
     observer: Option<Observer>,
     done: Option<oneshot::Sender<HandlerExit>>,
+    seal: Option<ResponseSeal>,
     status: Option<StatusCode>,
     exit: HandlerExit,
 }
 
 impl Drop for Report {
     fn drop(&mut self) {
+        if let Some(seal) = &self.seal {
+            seal.close();
+        }
         let exit = if std::thread::panicking() {
             HandlerExit::Panicked
         } else {

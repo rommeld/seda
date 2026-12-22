@@ -16,11 +16,12 @@ use http_body_util::{BodyExt, combinators::UnsyncBoxBody};
 use hyper::body::{Body, Bytes, Incoming};
 use seda_path::{Pattern, RequestPath};
 use seda_writer::LiveLimits;
+use tokio::sync::oneshot;
 use tower_service::Service;
 
 use crate::{
     HandlerExit, Prefix, Route, WriteError, Writer,
-    supervisor::{SERVER, Supervisor},
+    supervisor::{RequestScope, SERVER, Supervisor},
 };
 
 type BoxError = Box<dyn Error + Send + Sync>;
@@ -28,8 +29,7 @@ pub type ResponseBody = UnsyncBoxBody<Bytes, BoxError>;
 type Reply = Response<ResponseBody>;
 type BoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send>>;
 type Layer<B> = Arc<dyn Fn(Request<B>, Next<B>) -> BoxFuture<Reply> + Send + Sync>;
-type Handler<B> =
-    dyn Fn(Request<B>, Vec<String>, Option<Supervisor>) -> BoxFuture<Reply> + Send + Sync;
+type Handler<B> = dyn Fn(Request<B>, Vec<String>, RequestScope) -> BoxFuture<Reply> + Send + Sync;
 type PathId = usize;
 type Source = &'static Location<'static>;
 
@@ -58,7 +58,7 @@ pub struct Next<B> {
     scopes: Arc<[Layer<B>]>,
     index: usize,
     target: Target<B>,
-    server: Option<Supervisor>,
+    request: RequestScope,
 }
 
 enum Target<B> {
@@ -80,7 +80,7 @@ impl<B> Next<B> {
             return layer(request, self);
         }
         match self.target {
-            Target::Handler(endpoint, values) => (endpoint.handler)(request, values, self.server),
+            Target::Handler(endpoint, values) => (endpoint.handler)(request, values, self.request),
             Target::Fallback(response) => Box::pin(std::future::ready(response)),
         }
     }
@@ -164,12 +164,12 @@ impl<B: Send + 'static> AppBuilder<B> {
     {
         let supervisor = self.supervisor.clone();
         let handler = Arc::new(handler);
-        self.register(route, move |req, params, server| {
+        self.register(route, move |req, params, scope| {
             let handler = handler.clone();
             Box::pin(
                 supervisor
                     .clone()
-                    .short(server, move |writer| handler(req, params, writer)),
+                    .short(scope, move |writer| handler(req, params, writer)),
             )
         })
     }
@@ -178,14 +178,14 @@ impl<B: Send + 'static> AppBuilder<B> {
     fn register<P: 'static>(
         &mut self,
         route: &Route<P>,
-        handler: impl Fn(Request<B>, P, Option<Supervisor>) -> BoxFuture<Reply> + Send + Sync + 'static,
+        handler: impl Fn(Request<B>, P, RequestScope) -> BoxFuture<Reply> + Send + Sync + 'static,
     ) -> &mut Endpoint<B> {
         let decode = route.codec.decode;
-        let handler = move |req, values: Vec<String>, server| -> BoxFuture<Reply> {
+        let handler = move |req, values: Vec<String>, scope| -> BoxFuture<Reply> {
             let Some(params) = decode(&values) else {
                 return Box::pin(std::future::ready(error(StatusCode::BAD_REQUEST)));
             };
-            handler(req, params, server)
+            handler(req, params, scope)
         };
         let (_, _, endpoint) = self.routes.push_mut((
             route.pattern.clone(),
@@ -215,16 +215,15 @@ impl<B: Send + 'static> AppBuilder<B> {
     {
         let supervisor = self.supervisor.clone();
         let subscribe = Arc::new(subscribe);
-        let endpoint = self.register(route, move |req, params, server| {
-            let subscribe = subscribe.clone();
-            Box::pin(
-                supervisor
-                    .clone()
-                    .live(server, limits.clone(), move |writer| {
-                        subscribe(req, params, writer)
-                    }),
-            )
-        });
+        let endpoint =
+            self.register(route, move |req, params, scope| {
+                let subscribe = subscribe.clone();
+                Box::pin(supervisor.clone().supervised(
+                    scope,
+                    Some(limits.clone()),
+                    move |writer| subscribe(req, params, writer),
+                ))
+            });
         Self::with_metadata(route, endpoint, metadata)
     }
 
@@ -433,11 +432,22 @@ impl<B> App<B> {
             Err(_) => (Target::Fallback(error(StatusCode::BAD_REQUEST)), false),
             Ok(path) => self.resolve(method, path),
         };
+        let middleware = !scopes.is_empty()
+            || matches!(&target, Target::Handler(endpoint, _) if !endpoint.layers.is_empty());
+        let (_request_guard, cancelled) = if middleware {
+            let (guard, cancelled) = oneshot::channel();
+            (Some(guard), Some(cancelled))
+        } else {
+            (None, None)
+        };
         let mut response = Next {
             scopes,
             index: 0,
             target,
-            server: SERVER.try_with(Clone::clone).ok(),
+            request: RequestScope {
+                server: SERVER.try_with(Clone::clone).ok(),
+                cancelled,
+            },
         }
         .run(request)
         .await;

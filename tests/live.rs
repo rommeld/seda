@@ -1,8 +1,13 @@
-use std::{future::pending, sync::Arc, time::Duration};
+use std::{
+    future::{pending, ready},
+    sync::{Arc, Mutex},
+    task::{Context, Poll, Waker},
+    time::Duration,
+};
 
 use http::{Request, Response, StatusCode};
 use http_body_util::BodyExt;
-use seda::{AppBuilder, HandlerExit, LiveLimits, WriteError, route};
+use seda::{AppBuilder, HandlerExit, LiveLimits, WriteError, Writer, route};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
@@ -39,21 +44,23 @@ async fn comment_arrives_before_the_next_event_on_the_same_connection() {
         let mut builder = AppBuilder::new();
         let release = Arc::new(Barrier::new(2));
         let gate = release.clone();
-        builder.writer_live(
-            &LIVE,
-            limits.clone(),
-            move |_, params, writer| {
-                let gate = gate.clone();
-                async move {
-                    let mut stream = writer.start_sse().await?;
-                    stream.comment("ready").await?;
-                    gate.wait().await;
-                    stream.event(&params.id.to_string()).await?;
-                    stream.finish().await
-                }
-            },
-            metadata,
-        );
+        builder
+            .writer_live(
+                &LIVE,
+                limits.clone(),
+                move |_, params, writer| {
+                    let gate = gate.clone();
+                    async move {
+                        let mut stream = writer.start_sse().await?;
+                        stream.comment("ready").await?;
+                        gate.wait().await;
+                        stream.event(&params.id.to_string()).await?;
+                        stream.finish().await
+                    }
+                },
+                metadata,
+            )
+            .middleware(|req, next| async move { tokio::spawn(next.run(req)).await.unwrap() });
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let (stop, stopped) = oneshot::channel();
@@ -238,6 +245,67 @@ async fn live_exit_without_reply_does_not_wait_for_retained_writer() {
         writer.html("too late".into()).await,
         Err(WriteError::Closed)
     );
+}
+
+#[tokio::test]
+async fn live_exit_seals_the_response_before_notifying_the_observer() {
+    timeout(LIMIT, async {
+        let held = Arc::new(Mutex::new(None::<Writer>));
+        let at_exit = held.clone();
+        let (tx, mut exits) = mpsc::unbounded_channel();
+        let mut builder = AppBuilder::new();
+        builder.on_handler_exit(move |exit| {
+            let writer = at_exit.lock().unwrap().take().unwrap();
+            let mut write = std::pin::pin!(writer.html("late".into()));
+            let Poll::Ready(result) = write.as_mut().poll(&mut Context::from_waker(Waker::noop()))
+            else {
+                panic!("expected a terminal write to be ready");
+            };
+            tx.send((exit, result)).unwrap();
+        });
+        let forbidden = WriteError::Public(StatusCode::FORBIDDEN);
+        builder.writer_live(
+            &LIVE,
+            LiveLimits::default(),
+            move |_, params, writer| {
+                *held.lock().unwrap() = Some(writer);
+                ready(if params.id == 0 {
+                    Err(forbidden)
+                } else {
+                    Ok(())
+                })
+            },
+            metadata,
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (stop, stopped) = oneshot::channel();
+        let server = tokio::spawn(seda::serve(listener, builder.build().unwrap(), async {
+            stopped.await.unwrap()
+        }));
+        for (id, exit, status, expected_body) in [
+            (0, HandlerExit::Failed(forbidden), "403", "Forbidden"),
+            (1, HandlerExit::MissingReply, "500", ""),
+        ] {
+            let mut client = TcpStream::connect(address).await.unwrap();
+            let request =
+                format!("GET /live/{id} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+            client.write_all(request.as_bytes()).await.unwrap();
+            let mut reply = String::new();
+            client.read_to_string(&mut reply).await.unwrap();
+            let (headers, body) = reply.split_once("\r\n\r\n").unwrap();
+            assert!(
+                headers.starts_with(&format!("HTTP/1.1 {status} ")),
+                "{reply:?}"
+            );
+            assert_eq!(body, expected_body);
+            assert_eq!(exits.recv().await, Some((exit, Err(WriteError::Closed))));
+        }
+        stop.send(()).unwrap();
+        server.await.unwrap().unwrap();
+    })
+    .await
+    .unwrap();
 }
 
 #[tokio::test]

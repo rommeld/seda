@@ -11,7 +11,7 @@
 
 use std::{
     future::poll_fn,
-    sync::Arc,
+    sync::{Arc, Mutex},
     task::{Context, Poll, ready},
 };
 
@@ -63,8 +63,23 @@ type Handoff = Result<Response<Body>, WriteError>;
 pub struct Coordinator(oneshot::Receiver<Handoff>);
 pub struct Writer {
     response: oneshot::Sender<Handoff>,
-    receipt: Option<oneshot::Sender<Result<Commit, WriteError>>>,
+    receipt: Option<Receipt>,
     live: Option<LiveLimits>,
+}
+
+#[derive(Clone, Default)]
+pub struct ResponseSeal(Arc<Mutex<bool>>);
+
+impl ResponseSeal {
+    /// Reject new writes without discarding a response already handed off.
+    pub fn close(&self) {
+        *self.0.lock().expect("response seal poisoned") = true;
+    }
+}
+
+struct Receipt {
+    send: oneshot::Sender<Result<Commit, WriteError>>,
+    seal: ResponseSeal,
 }
 
 pub enum Commit {
@@ -93,21 +108,27 @@ pub fn short_exchange() -> (Coordinator, Writer) {
 /// Notify the supervisor at handoff, even if the client drops the response
 /// before the coordinator next runs.
 pub fn supervised(
-    live: LiveLimits,
+    live: Option<LiveLimits>,
 ) -> (
     Coordinator,
     Writer,
+    ResponseSeal,
     oneshot::Receiver<Result<Commit, WriteError>>,
 ) {
     let (response, head) = oneshot::channel();
-    let (receipt, rx) = oneshot::channel();
+    let (send, rx) = oneshot::channel();
+    let seal = ResponseSeal::default();
     (
         Coordinator(head),
         Writer {
             response,
-            receipt: Some(receipt),
-            live: Some(live),
+            receipt: Some(Receipt {
+                send,
+                seal: seal.clone(),
+            }),
+            live,
         },
+        seal,
         rx,
     )
 }
@@ -198,22 +219,37 @@ impl Writer {
         response
             .headers_mut()
             .insert(CONTENT_TYPE, HeaderValue::from_static(content_type));
-        let result = self
-            .response
-            .send(Ok(response))
-            .map_err(|_| WriteError::Closed);
-        if let Some(receipt) = self.receipt {
-            let _ = receipt.send(result.map(|()| commit));
-        }
-        result
+        self.handoff(Ok(response), Ok(commit))
     }
 
     fn reject(self, error: WriteError) -> WriteError {
-        let _ = self.response.send(Err(error));
+        self.handoff(Err(error), Err(error))
+            .expect_err("rejection cannot commit")
+    }
+
+    fn handoff(
+        self,
+        response: Handoff,
+        commit: Result<Commit, WriteError>,
+    ) -> Result<(), WriteError> {
         if let Some(receipt) = self.receipt {
-            let _ = receipt.send(Err(error));
+            let sealed = receipt.seal.0.lock().expect("response seal poisoned");
+            if *sealed {
+                return Err(WriteError::Closed);
+            }
+            let result = self
+                .response
+                .send(response)
+                .map_err(|_| WriteError::Closed)
+                .and(commit);
+            let status = result.as_ref().map(|_| ()).map_err(|error| *error);
+            let _ = receipt.send.send(result);
+            status
+        } else {
+            let result = commit.map(|_| ());
+            let sent = self.response.send(response);
+            result.and_then(|()| sent.map_err(|_| WriteError::Closed))
         }
-        error
     }
 }
 

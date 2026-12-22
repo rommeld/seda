@@ -1,4 +1,8 @@
-use std::{future::pending, sync::Arc, time::Duration};
+use std::{
+    future::pending,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 use http::{Request, Response, StatusCode};
 use http_body_util::BodyExt;
@@ -224,6 +228,72 @@ async fn deadline_begins_at_handoff_and_drops_the_work() {
         Some(HandlerExit::TimedOut)
     );
     assert!(stopped.await.is_err());
+}
+
+#[tokio::test]
+async fn spawned_pending_handler_stops_on_disconnect_or_shutdown() {
+    timeout(LIMIT, async {
+        for disconnect in [true, false] {
+            let mut builder = AppBuilder::new();
+            let mut exits = observe(&mut builder);
+            let started = Arc::new(Notify::new());
+            let release = Arc::new(Notify::new());
+            let (alive, mut dropped) = oneshot::channel::<()>();
+            let alive = Mutex::new(Some(alive));
+            let (start, gate) = (started.clone(), release.clone());
+            builder
+                .writer_route(&SHOW, move |_, _, writer| {
+                    let (start, gate) = (start.clone(), gate.clone());
+                    let alive = alive.lock().unwrap().take().unwrap();
+                    async move {
+                        let _alive = alive;
+                        start.notify_one();
+                        gate.notified().await;
+                        writer.html("late".into()).await
+                    }
+                })
+                .middleware(|req, next| async move { tokio::spawn(next.run(req)).await.unwrap() });
+            let app = builder.build().unwrap();
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let (stop, stopped) = oneshot::channel();
+            let server = tokio::spawn(seda::serve(listener, app.clone(), async {
+                stopped.await.unwrap()
+            }));
+            let mut client = TcpStream::connect(address).await.unwrap();
+            client
+                .write_all(b"GET /rooms/42 HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                .await
+                .unwrap();
+            started.notified().await;
+            let client = if disconnect {
+                drop(client);
+                assert_eq!(exits.recv().await, Some(HandlerExit::Cancelled));
+                None
+            } else {
+                Some(client)
+            };
+            stop.send(()).unwrap();
+            server.await.unwrap().unwrap();
+            if !disconnect {
+                assert!(matches!(
+                    exits.try_recv().unwrap(),
+                    HandlerExit::Cancelled | HandlerExit::Shutdown
+                ));
+            }
+            drop(client);
+            assert!(matches!(
+                dropped.try_recv(),
+                Err(oneshot::error::TryRecvError::Closed)
+            ));
+            release.notify_one();
+            tokio::task::yield_now().await;
+            assert!(exits.try_recv().is_err());
+            drop(app);
+        }
+    })
+    .await
+    .unwrap();
 }
 
 #[tokio::test]

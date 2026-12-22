@@ -145,3 +145,21 @@ all five limits. The client again checked content before measuring.
 Each Writer run peaked at 1,025,024 queued bytes, 128 queued frames, and 64
 producers. After the slow clients disconnected, all 64 body permits and 64
 producer permits returned, with zero queued bytes and frames.
+
+## Response sealing and request cancellation follow-up
+
+Two more sets of five alternating pairs used the same release build command
+and workload. The page p95 exceeded the 15% budget in both sets. The other
+four metrics passed. These runs do not establish that the earlier performance
+decision still holds at this revision.
+
+| Metric | First set owned → Writer | Second set owned → Writer |
+| --- | ---: | ---: |
+| Page p50 µs | 59.8 → 61.3 | 59.5 → 61.0 |
+| Page p95 µs | 83.7 → 96.9 (+15.8%) | 84.9 → 99.6 (+17.3%) |
+| Pages per second | 249892 → 237946 | 249976 → 237339 |
+| Comment p95 µs | 415.4 → 512.4 | 386.8 → 607.2 |
+| RSS growth KiB | 5920 → 5744 | 5920 → 5744 |
+
+All ten Writer runs recovered 64 body permits and 64 producer permits and
+returned to zero queued bytes and frames after disconnect.
