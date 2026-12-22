@@ -43,8 +43,8 @@ async fn asset_versions_cache_and_validate_each_representation() {
     let response = app
         .dispatch(
             Request::get(&url)
-                .header(ACCEPT_ENCODING, "gzip")
-                .header(IF_NONE_MATCH, identity)
+                .header(ACCEPT_ENCODING, "gzip;Q=1, identity;q=0")
+                .header(IF_NONE_MATCH, identity.clone())
                 .body(())
                 .unwrap(),
         )
@@ -99,6 +99,32 @@ async fn asset_versions_cache_and_validate_each_representation() {
             .to_bytes()
             .is_empty()
     );
+    for (tag, status) in [
+        (&gzip, StatusCode::OK),
+        (&identity, StatusCode::NOT_MODIFIED),
+    ] {
+        let response = app
+            .dispatch(
+                Request::get(&url)
+                    .header(ACCEPT_ENCODING, "gzip;Q=0, *;q=1")
+                    .header(IF_NONE_MATCH, tag)
+                    .body(())
+                    .unwrap(),
+            )
+            .await;
+        assert_eq!(response.status(), status);
+        assert_eq!(response.headers()[ETAG], identity);
+        assert!(!response.headers().contains_key(CONTENT_ENCODING));
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(
+            body.as_ref(),
+            if status == StatusCode::OK {
+                &b"abc"[..]
+            } else {
+                b""
+            }
+        );
+    }
     let response = app
         .dispatch(
             Request::get(&url)

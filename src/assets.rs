@@ -163,7 +163,13 @@ fn preferences(headers: &http::HeaderMap) -> (u16, u16) {
         .flat_map(|v| v.split(','))
     {
         let (coding, q) = if let Some((coding, parameter)) = token.split_once(';') {
-            let Some(q) = parameter.trim().strip_prefix("q=").and_then(quality) else {
+            let Some((name, weight)) = parameter.trim().split_once('=') else {
+                continue;
+            };
+            if !name.eq_ignore_ascii_case("q") {
+                continue;
+            }
+            let Some(q) = quality(weight) else {
                 continue;
             };
             (coding, q)
