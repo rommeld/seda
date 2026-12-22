@@ -20,6 +20,8 @@ publish = false
 workspace = true
 
 [dependencies]
+cap-fs-ext = "4"
+cap-std = "4"
 futures-core = "0.3"
 http = "1"
 http-body-util = "0.1"
@@ -35,10 +37,15 @@ seda-writer = { path = "crates/seda-writer" }
 serde.workspace = true
 serde_html_form = "0.4"
 serde_json = "1"
+sha2 = "0.11"
 tempfile = "3"
 thiserror.workspace = true
 tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "rt", "sync", "time"] }
+tokio-util = { version = "0.7", features = ["io"] }
 tower-service = "0.3"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [dev-dependencies]
 maud.workspace = true
