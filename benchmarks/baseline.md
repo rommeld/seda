@@ -128,3 +128,20 @@ and cleanup on disconnect. [Supervision tests](../tests/supervision.rs) check
 early acknowledgments, late failures, deadlines, and a single controlled `500`
 for missing replies and panics. [Compile tests](../tests/ui.rs) reject a
 second write, including a write after starting a stream.
+
+## PR #1 follow-up
+
+After fixing handler exit and shutdown, five more alternating pairs passed
+all five limits. The client again checked content before measuring.
+
+| Metric | Owned median | Writer median | Writer vs. owned |
+| --- | ---: | ---: | ---: |
+| Page p50 µs | 61.5 | 61.3 | −0.3% |
+| Page p95 µs | 83.7 | 81.2 | −3.0% |
+| Pages per second | 249172 | 243720 | 97.8% |
+| Comment p95 µs | 360.3 | 478.1 | +117.8 µs |
+| RSS growth KiB | 5808 | 5872 | +64 KiB |
+
+Each Writer run peaked at 1,025,024 queued bytes, 128 queued frames, and 64
+producers. After the slow clients disconnected, all 64 body permits and 64
+producer permits returned, with zero queued bytes and frames.

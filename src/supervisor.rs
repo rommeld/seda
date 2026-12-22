@@ -35,8 +35,14 @@ type Observer = Arc<dyn Fn(HandlerExit) + Send + Sync>;
 
 #[derive(Clone, Default)]
 pub(crate) struct Supervisor {
-    tasks: Arc<Mutex<JoinSet<()>>>,
+    tasks: Arc<Mutex<Tasks>>,
     observer: Arc<OnceLock<Observer>>,
+}
+
+#[derive(Default)]
+struct Tasks {
+    running: JoinSet<()>,
+    stopped: bool,
 }
 
 tokio::task_local! {
@@ -53,40 +59,51 @@ impl Supervisor {
 
     fn spawn(&self, task: impl Future<Output = ()> + Send + 'static) {
         let mut tasks = self.tasks.lock().expect("handler task set poisoned");
-        while tasks.try_join_next().is_some() {}
-        tasks.spawn(task);
+        if !tasks.stopped {
+            while tasks.running.try_join_next().is_some() {}
+            tasks.running.spawn(task);
+        }
     }
 
     pub async fn shutdown(&self) {
-        let mut tasks = std::mem::take(&mut *self.tasks.lock().expect("handler task set poisoned"));
+        let mut tasks = {
+            let mut tasks = self.tasks.lock().expect("handler task set poisoned");
+            tasks.stopped = true;
+            std::mem::take(&mut tasks.running)
+        };
         tasks.shutdown().await;
-    }
-
-    fn owner(&self) -> Self {
-        SERVER
-            .try_with(Clone::clone)
-            .unwrap_or_else(|_| self.clone())
     }
 
     pub async fn short<F>(
         self,
+        server: Option<Self>,
         start: impl FnOnce(Writer) -> F + Send + 'static,
     ) -> Response<ResponseBody>
     where
         F: Future<Output = Result<(), WriteError>> + Send + 'static,
     {
         let (mut head, writer) = short_exchange();
-        let mut handler = Box::pin(guarded(async move { start(writer).await }));
         let mut report = Report {
             observer: self.observer.get().cloned(),
             done: None,
             status: None,
             exit: HandlerExit::Cancelled,
         };
+        let mut handler = Box::pin(guarded(async move { start(writer).await }));
         let (response, exit) = tokio::select! {
             biased;
-            exit = &mut handler => (head.try_receive(), Poll::Ready(exit)),
-            response = head.wait() => (response, Poll::Pending),
+            exit = &mut handler => {
+                head.close();
+                (head.try_receive(), Poll::Ready(exit))
+            },
+            response = head.wait() => {
+                let exit = if matches!(response, Err(HandoffError::Missing)) {
+                    Poll::Ready(handler.as_mut().await)
+                } else {
+                    Poll::Pending
+                };
+                (response, exit)
+            },
         };
         let response = match response {
             Ok(response) => response,
@@ -105,7 +122,7 @@ impl Supervisor {
             Poll::Pending => {
                 report.exit = HandlerExit::Shutdown;
                 let work = timeout(FOLLOW_UP, handler);
-                self.owner().spawn(async move {
+                server.as_ref().unwrap_or(&self).spawn(async move {
                     report.exit = work.await.unwrap_or(HandlerExit::TimedOut);
                     drop(report);
                 });
@@ -121,6 +138,7 @@ impl Supervisor {
 
     pub async fn live<F>(
         self,
+        server: Option<Self>,
         live: LiveLimits,
         start: impl FnOnce(Writer) -> F + Send + 'static,
     ) -> Response<ResponseBody>
@@ -130,23 +148,32 @@ impl Supervisor {
         let Some(producer) = live.producer() else {
             return failure(HandlerExit::Failed(WriteError::Busy));
         };
-        let (head, writer, committed) = supervised(live);
+        let (mut head, writer, committed) = supervised(live);
         let (guard, cancelled) = oneshot::channel();
         let (done, outcome) = oneshot::channel();
+        let mut outcome = LiveOutcome::Pending(outcome);
         let report = Report {
             observer: self.observer.get().cloned(),
             done: Some(done),
             status: None,
             exit: HandlerExit::Shutdown,
         };
-        self.owner().spawn(async move {
+        server.as_ref().unwrap_or(&self).spawn(async move {
             let mut report = report;
             let handler = async move { start(writer).await };
             report.exit = supervise(handler, committed, cancelled, &mut report.status).await;
             drop(producer);
         });
 
-        match head.receive().await {
+        let response = tokio::select! {
+            biased;
+            response = head.wait() => response,
+            _ = poll_fn(|cx| outcome.poll(cx)) => {
+                head.close();
+                head.try_receive()
+            }
+        };
+        match response {
             Ok(response) => response.map(|body| match body {
                 Body::Full(text) => text.map_err(Into::into).boxed_unsync(),
                 Body::Events(mut events) => LiveBody {
@@ -159,7 +186,7 @@ impl Supervisor {
                 .boxed_unsync(),
             }),
             Err(HandoffError::Failed(error)) => failure(HandlerExit::Failed(error)),
-            Err(HandoffError::Missing) => failure(outcome.await.unwrap_or(HandlerExit::Shutdown)),
+            Err(HandoffError::Missing) => failure(poll_fn(|cx| outcome.poll(cx)).await),
         }
     }
 }
@@ -187,9 +214,27 @@ fn failure(exit: HandlerExit) -> Response<ResponseBody> {
 
 struct LiveBody {
     events: Events,
-    outcome: oneshot::Receiver<HandlerExit>,
+    outcome: LiveOutcome,
     _guard: oneshot::Sender<()>,
     permit: Option<tokio::sync::OwnedSemaphorePermit>,
+}
+
+enum LiveOutcome {
+    Pending(oneshot::Receiver<HandlerExit>),
+    Exited(HandlerExit),
+}
+
+impl LiveOutcome {
+    fn poll(&mut self, cx: &mut Context<'_>) -> Poll<HandlerExit> {
+        match self {
+            Self::Exited(exit) => Poll::Ready(*exit),
+            Self::Pending(outcome) => {
+                let exit = ready!(Pin::new(outcome).poll(cx)).unwrap_or(HandlerExit::Shutdown);
+                *self = Self::Exited(exit);
+                Poll::Ready(exit)
+            }
+        }
+    }
 }
 
 impl hyper::body::Body for LiveBody {
@@ -203,13 +248,18 @@ impl hyper::body::Body for LiveBody {
         if self.permit.is_none() {
             return Poll::Ready(None);
         }
-        let frame = ready!(self.events.poll_next(cx));
+        let outcome = self.outcome.poll(cx);
+        let frame = if outcome.is_ready() {
+            self.events.drain_next()
+        } else {
+            ready!(self.events.poll_next(cx))
+        };
         if let Ok(Some(bytes)) = frame {
             return Poll::Ready(Some(Ok(Frame::data(bytes.into()))));
         }
-        let outcome = ready!(Pin::new(&mut self.outcome).poll(cx));
+        let outcome = ready!(outcome);
         self.permit = None;
-        if frame.is_ok() && matches!(outcome, Ok(HandlerExit::Completed)) {
+        if frame.is_ok() && outcome == HandlerExit::Completed {
             Poll::Ready(None)
         } else {
             Poll::Ready(Some(Err(IncompleteStream)))
@@ -241,7 +291,17 @@ async fn supervise(
     tokio::pin!(guarded);
     let (commit, exit) = tokio::select! {
         biased;
-        handoff = &mut committed => (handoff.ok(), None),
+        handoff = &mut committed => match handoff {
+            Ok(handoff) => (Some(handoff), None),
+            Err(_) => {
+                let exit = tokio::select! {
+                    biased;
+                    _ = &mut cancelled => HandlerExit::Cancelled,
+                    exit = &mut guarded => exit,
+                };
+                (None, Some(exit))
+            }
+        },
         _ = &mut cancelled => return HandlerExit::Cancelled,
         exit = &mut guarded => (committed.try_recv().ok(), Some(exit)),
     };

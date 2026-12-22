@@ -206,6 +206,85 @@ async fn drain_before_eof_or_error_and_release_the_body_permit() {
 }
 
 #[tokio::test]
+async fn live_exit_without_reply_does_not_wait_for_retained_writer() {
+    let mut builder = AppBuilder::new();
+    let (exited, mut exits) = mpsc::unbounded_channel();
+    builder.on_handler_exit(move |exit| exited.send(exit).unwrap());
+    let (tx, mut held) = mpsc::unbounded_channel();
+    builder.writer_live(
+        &LIVE,
+        LiveLimits::default(),
+        move |_, _, writer| {
+            tx.send(writer).ok().unwrap();
+            async { Ok(()) }
+        },
+        metadata,
+    );
+    let app = builder.build().unwrap();
+    let response = timeout(LIMIT, app.dispatch(request(1))).await.unwrap();
+    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(
+        response
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .is_empty()
+    );
+    assert_eq!(exits.try_recv().unwrap(), HandlerExit::MissingReply);
+    let writer = held.try_recv().ok().unwrap();
+    assert_eq!(
+        writer.html("too late".into()).await,
+        Err(WriteError::Closed)
+    );
+}
+
+#[tokio::test]
+async fn live_body_drains_and_releases_capacity_even_if_failed_handler_retained_sender() {
+    timeout(LIMIT, async {
+        let limits = LiveLimits::default();
+        let mut builder = AppBuilder::new();
+        let (exited, mut exits) = mpsc::unbounded_channel();
+        builder.on_handler_exit(move |exit| exited.send(exit).unwrap());
+        let (tx, mut held) = mpsc::unbounded_channel();
+        builder.writer_live(
+            &LIVE,
+            limits.clone(),
+            move |_, _, writer| {
+                let tx = tx.clone();
+                async move {
+                    let mut stream = writer.start_sse().await?;
+                    stream.comment("first").await?;
+                    tx.send(stream).ok().unwrap();
+                    Err(WriteError::InvalidLine)
+                }
+            },
+            metadata,
+        );
+        let app = builder.build().unwrap();
+        let response = app.dispatch(request(1)).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let mut body = response.into_body();
+        let mut sender = held.recv().await.unwrap();
+        assert_eq!(
+            exits.recv().await,
+            Some(HandlerExit::Failed(WriteError::InvalidLine))
+        );
+        assert_eq!(
+            body.frame().await.unwrap().unwrap().into_data().unwrap(),
+            ": first\n\n"
+        );
+        assert!(body.frame().await.unwrap().is_err());
+        assert!(body.frame().await.is_none());
+        restored(&limits);
+        assert_eq!(sender.event("too late").await, Err(WriteError::Closed));
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn drained_producers_do_not_release_unpolled_bodies() {
     timeout(LIMIT, async {
         let limits = LiveLimits::default();

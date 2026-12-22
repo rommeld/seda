@@ -18,14 +18,18 @@ use seda_path::{Pattern, RequestPath};
 use seda_writer::LiveLimits;
 use tower_service::Service;
 
-use crate::{HandlerExit, Prefix, Route, WriteError, Writer, supervisor::Supervisor};
+use crate::{
+    HandlerExit, Prefix, Route, WriteError, Writer,
+    supervisor::{SERVER, Supervisor},
+};
 
 type BoxError = Box<dyn Error + Send + Sync>;
 pub type ResponseBody = UnsyncBoxBody<Bytes, BoxError>;
 type Reply = Response<ResponseBody>;
 type BoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send>>;
 type Layer<B> = Arc<dyn Fn(Request<B>, Next<B>) -> BoxFuture<Reply> + Send + Sync>;
-type Handler<B> = dyn Fn(Request<B>, Vec<String>) -> BoxFuture<Reply> + Send + Sync;
+type Handler<B> =
+    dyn Fn(Request<B>, Vec<String>, Option<Supervisor>) -> BoxFuture<Reply> + Send + Sync;
 type PathId = usize;
 type Source = &'static Location<'static>;
 
@@ -54,6 +58,7 @@ pub struct Next<B> {
     scopes: Arc<[Layer<B>]>,
     index: usize,
     target: Target<B>,
+    server: Option<Supervisor>,
 }
 
 enum Target<B> {
@@ -75,7 +80,7 @@ impl<B> Next<B> {
             return layer(request, self);
         }
         match self.target {
-            Target::Handler(endpoint, values) => (endpoint.handler)(request, values),
+            Target::Handler(endpoint, values) => (endpoint.handler)(request, values, self.server),
             Target::Fallback(response) => Box::pin(std::future::ready(response)),
         }
     }
@@ -134,7 +139,7 @@ impl<B: Send + 'static> AppBuilder<B> {
         F: Future<Output = Response<R>> + Send + 'static,
         R: Body<Data = Bytes, Error: Into<BoxError>> + Send + 'static,
     {
-        self.register(route, move |req, params| {
+        self.register(route, move |req, params, _| {
             let response = handler(req, params);
             Box::pin(async move {
                 response
@@ -159,12 +164,12 @@ impl<B: Send + 'static> AppBuilder<B> {
     {
         let supervisor = self.supervisor.clone();
         let handler = Arc::new(handler);
-        self.register(route, move |req, params| {
+        self.register(route, move |req, params, server| {
             let handler = handler.clone();
             Box::pin(
                 supervisor
                     .clone()
-                    .short(move |writer| handler(req, params, writer)),
+                    .short(server, move |writer| handler(req, params, writer)),
             )
         })
     }
@@ -173,14 +178,14 @@ impl<B: Send + 'static> AppBuilder<B> {
     fn register<P: 'static>(
         &mut self,
         route: &Route<P>,
-        handler: impl Fn(Request<B>, P) -> BoxFuture<Reply> + Send + Sync + 'static,
+        handler: impl Fn(Request<B>, P, Option<Supervisor>) -> BoxFuture<Reply> + Send + Sync + 'static,
     ) -> &mut Endpoint<B> {
         let decode = route.codec.decode;
-        let handler = move |req, values: Vec<String>| -> BoxFuture<Reply> {
+        let handler = move |req, values: Vec<String>, server| -> BoxFuture<Reply> {
             let Some(params) = decode(&values) else {
                 return Box::pin(std::future::ready(error(StatusCode::BAD_REQUEST)));
             };
-            handler(req, params)
+            handler(req, params, server)
         };
         let (_, _, endpoint) = self.routes.push_mut((
             route.pattern.clone(),
@@ -210,16 +215,17 @@ impl<B: Send + 'static> AppBuilder<B> {
     {
         let supervisor = self.supervisor.clone();
         let subscribe = Arc::new(subscribe);
-        self.live(
-            route,
-            move |req, params| {
-                let subscribe = subscribe.clone();
+        let endpoint = self.register(route, move |req, params, server| {
+            let subscribe = subscribe.clone();
+            Box::pin(
                 supervisor
                     .clone()
-                    .live(limits.clone(), move |writer| subscribe(req, params, writer))
-            },
-            metadata,
-        )
+                    .live(server, limits.clone(), move |writer| {
+                        subscribe(req, params, writer)
+                    }),
+            )
+        });
+        Self::with_metadata(route, endpoint, metadata)
     }
 
     /// Registers a subscription without ever opening the stream for a HEAD request.
@@ -235,8 +241,16 @@ impl<B: Send + 'static> AppBuilder<B> {
         R: Body<Data = Bytes, Error: Into<BoxError>> + Send + 'static,
     {
         let endpoint = self.route(route, subscribe);
+        Self::with_metadata(route, endpoint, metadata)
+    }
+
+    fn with_metadata<'a, P: 'static>(
+        route: &Route<P>,
+        endpoint: &'a mut Endpoint<B>,
+        metadata: impl Fn(P) -> Response<()> + Send + Sync + 'static,
+    ) -> &'a mut Endpoint<B> {
         let decode = route.codec.decode;
-        endpoint.metadata = Some(Box::new(move |_, values| {
+        endpoint.metadata = Some(Box::new(move |_, values, _| {
             let reply = match decode(&values) {
                 Some(params) => metadata(params).map(|()| ResponseBody::default()),
                 None => error(StatusCode::BAD_REQUEST),
@@ -423,6 +437,7 @@ impl<B> App<B> {
             scopes,
             index: 0,
             target,
+            server: SERVER.try_with(Clone::clone).ok(),
         }
         .run(request)
         .await;

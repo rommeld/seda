@@ -130,6 +130,10 @@ impl Coordinator {
             .map_err(|_| HandoffError::Missing)?
             .map_err(Into::into)
     }
+
+    pub fn close(&mut self) {
+        self.0.close();
+    }
 }
 
 impl Writer {
@@ -304,10 +308,24 @@ impl Events {
             return Poll::Ready(Ok(None));
         };
         let frame = ready!(queue.rx.poll_recv(cx));
+        Poll::Ready(self.decode(frame))
+    }
+
+    /// Stop accepting new frames and drain without waiting for the producer.
+    pub fn drain_next(&mut self) -> Result<Option<String>, IncompleteStream> {
+        let Some(queue) = &mut self.0 else {
+            return Ok(None);
+        };
+        queue.rx.close();
+        let frame = queue.rx.try_recv().ok();
+        self.decode(frame)
+    }
+
+    fn decode(&mut self, frame: Option<Frame>) -> Result<Option<String>, IncompleteStream> {
         if let Some(Frame::Data(bytes, _charge)) = frame {
-            return Poll::Ready(Ok(Some(bytes)));
+            return Ok(Some(bytes));
         }
         self.0 = None;
-        Poll::Ready(frame.map(|_| None).ok_or(IncompleteStream))
+        frame.map(|_| None).ok_or(IncompleteStream)
     }
 }

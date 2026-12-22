@@ -1,8 +1,8 @@
 use std::{future::pending, sync::Arc, time::Duration};
 
-use http::{Request, StatusCode};
+use http::{Request, Response, StatusCode};
 use http_body_util::BodyExt;
-use seda::{AppBuilder, HandlerExit, Prefix, WriteError, route};
+use seda::{AppBuilder, HandlerExit, LiveLimits, Prefix, WriteError, route};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
@@ -12,6 +12,7 @@ use tokio::{
 
 route!(SHOW, GET, "/rooms/{room}", { room: u64 });
 route!(SEND, POST, "/rooms/{room}/messages", { room: u64 });
+route!(LIVE, GET, "/live", {});
 const LIMIT: Duration = Duration::from_secs(3);
 
 fn observe<B: Send + 'static>(app: &mut AppBuilder<B>) -> mpsc::UnboundedReceiver<HandlerExit> {
@@ -104,17 +105,31 @@ async fn returned_public_error_uses_only_the_status_and_reason() {
     let mut builder = AppBuilder::new();
     let mut exits = observe(&mut builder);
     let error = WriteError::Public(StatusCode::FORBIDDEN);
-    builder.writer_route(&SHOW, move |_, _, _| async move { Err(error) });
-    let app = builder.build().unwrap();
-    let reply = app
-        .dispatch(Request::get("/rooms/42").body(()).unwrap())
-        .await;
-    assert_eq!(reply.status(), StatusCode::FORBIDDEN);
-    assert_eq!(
-        reply.into_body().collect().await.unwrap().to_bytes(),
-        "Forbidden"
+    let reject = move || async move {
+        tokio::task::yield_now().await;
+        Err(error)
+    };
+    builder.writer_route(&SHOW, move |_, _, _| reject());
+    builder.writer_live(
+        &LIVE,
+        LiveLimits::default(),
+        move |_, _, _| reject(),
+        |_| Response::new(()),
     );
-    assert_eq!(exits.recv().await, Some(HandlerExit::Failed(error)));
+    let app = builder.build().unwrap();
+    timeout(LIMIT, async {
+        for path in ["/rooms/42", "/live"] {
+            let reply = app.dispatch(Request::get(path).body(()).unwrap()).await;
+            assert_eq!(reply.status(), StatusCode::FORBIDDEN, "{path}");
+            assert_eq!(
+                reply.into_body().collect().await.unwrap().to_bytes(),
+                "Forbidden"
+            );
+            assert_eq!(exits.recv().await, Some(HandlerExit::Failed(error)));
+        }
+    })
+    .await
+    .unwrap();
 }
 
 #[tokio::test]
@@ -229,6 +244,8 @@ async fn server_owns_work_after_connection_close_and_joins_it_on_shutdown() {
                     _ => Ok(()),
                 }
             }
+        }).middleware(|req, next| async move {
+            tokio::spawn(next.run(req)).await.unwrap()
         });
         let app = builder.build().unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
