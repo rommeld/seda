@@ -68,3 +68,63 @@ median of each column. All limits must pass against that host's owned baseline.
 | Page throughput | At least 90% | Keep the capacity cost of supervision below one request in ten at fixed concurrency. |
 | First comment p95 | At most 250 µs more | Allow for the observed 232 µs range between runs but reject waiting for the first 10 ms event. |
 | Slow-reader RSS growth | At most 3,072 KiB more | Allow 48 KiB per reader: four 8 KiB frames plus 16 KiB for the producer, pending data, and bookkeeping. |
+
+## Decision: keep Writer with inline short handlers
+
+Writer passed all five limits after the service began polling short handlers
+inline. Only follow-up work that remains pending after a write needs its own
+task. Live handlers still run under supervision in separate tasks. Owned
+responses remain available through `route` and `live`.
+
+The comparison used the host, runtime, client, and fixtures above. Both servers
+now set Hyper's HTTP/1 buffer limit to 32 KiB. Compare each Writer column with
+its paired owned runs, not with the earlier measurements under Hyper's default
+buffer limit. The client verified the same HTML and both complete event
+sequences before every run.
+
+```sh
+	cargo build --release --locked -p seda-bench
+	for run in 1 2 3 4 5; do
+		target/release/measure target/release/owned || exit 1
+		target/release/measure target/release/writer --writer || exit 1
+	done
+	cargo test --workspace --locked
+```
+
+The first experiment spawned a task for every short request. Its median page
+latency rose 19.0% and throughput fell to 85.8% of owned responses. The table
+shows medians across five alternating pairs before and after the change.
+
+| Metric | Owned before | Spawned Writer | Owned after | Inline Writer | Inline vs. owned |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Page p50 µs | 60.6 | 72.1 | 62.2 | 61.0 | −1.9% |
+| Page p95 µs | 92.3 | 97.9 | 114.9 | 118.1 | +2.8% |
+| Pages per second | 244970 | 210101 | 231934 | 232927 | 100.4% |
+| Comment p95 µs | 502.8 | 495.3 | 428.7 | 593.8 | +165.1 µs |
+| RSS growth KiB | 5936 | 5648 | 5824 | 5856 | +32 KiB |
+
+The small throughput difference does not establish a speed advantage. The
+individual rounds below show how much results varied. Each pair lists owned
+first and inline Writer second.
+
+| Round | Page p50 µs | Page p95 µs | Pages per second | Comment p95 µs | Growth KiB |
+| --- | --- | --- | --- | --- | --- |
+| 1 | 60.5, 61.0 | 83.8, 118.1 | 251281, 232927 | 484.7, 581.9 | 5936, 5856 |
+| 2 | 62.2, 68.4 | 114.9, 126.7 | 231934, 198689 | 418.2, 502.0 | 5824, 5728 |
+| 3 | 99.2, 68.4 | 144.3, 134.3 | 161915, 194850 | 428.7, 593.8 | 5824, 5840 |
+| 4 | 65.2, 60.3 | 130.6, 88.4 | 201610, 242249 | 474.3, 621.2 | 5824, 5856 |
+| 5 | 60.1, 61.0 | 85.6, 81.1 | 250546, 244207 | 371.0, 673.3 | 5824, 5856 |
+
+Each of the ten Writer runs peaked at 64 active producers, 128 queued frames,
+and 1,025,024 queued bytes. Two 8,008-byte events fit each 16 KiB queue.
+The four-frame limit binds first for smaller events. The client closed all
+64 sockets and checked `/stats` before stopping the server. Every run returned
+all 64 body permits and 64 producer permits within two seconds. Both queued
+frames and charged bytes returned to zero. The server reports connection
+errors on stderr when the slow readers close with unread data.
+
+[Live tests](../tests/live.rs) check early comments, backpressure, body errors,
+and cleanup on disconnect. [Supervision tests](../tests/supervision.rs) check
+early acknowledgments, late failures, deadlines, and a single controlled `500`
+for missing replies and panics. [Compile tests](../tests/ui.rs) reject a
+second write, including a write after starting a stream.

@@ -55,6 +55,7 @@ where
                 let service = TowerToHyperService::new(service.clone());
                 connections.spawn(SERVER.scope(handlers.clone(), async move {
                     let result = http1::Builder::new()
+                        .max_buf_size(32 * 1024)
                         .timer(TokioTimer::new())
                         .serve_connection(TokioIo::new(socket), service)
                         .await;

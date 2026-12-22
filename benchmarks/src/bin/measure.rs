@@ -166,10 +166,29 @@ async fn slow_readers(address: SocketAddr, pid: u32) -> Result<Vec<TcpStream>> {
     Ok(readers)
 }
 
+async fn stats(address: SocketAddr) -> Result<[usize; 7]> {
+    let response = connect(address)
+        .await?
+        .send_request(
+            Request::get("/stats")
+                .header("host", "localhost")
+                .body(Empty::new())?,
+        )
+        .await?;
+    ensure!(response.status() == StatusCode::OK, "missing Writer stats");
+    let bytes = response.into_body().collect().await?.to_bytes();
+    let values = std::str::from_utf8(&bytes)?
+        .split_whitespace()
+        .map(str::parse)
+        .collect::<Result<Vec<_>, _>>()?;
+    values.try_into().map_err(|_| anyhow::anyhow!("bad stats"))
+}
+
 async fn run() -> Result<()> {
     let binary = std::env::args_os()
         .nth(1)
-        .context("usage: measure SERVER_BINARY")?;
+        .context("usage: measure SERVER_BINARY [--writer]")?;
+    let writer = std::env::args().nth(2).as_deref() == Some("--writer");
     let mut server = Command::new(binary)
         .stdout(Stdio::piped())
         .kill_on_drop(true)
@@ -183,7 +202,36 @@ async fn run() -> Result<()> {
     verify(address).await?;
     measure(address, SHOW, 10_000).await?;
     measure(address, LIVE, 25).await?;
-    let _readers = slow_readers(address, pid).await?;
+    let before = if writer {
+        Some(stats(address).await?)
+    } else {
+        None
+    };
+    let readers = slow_readers(address, pid).await?;
+    if let Some(before) = before {
+        ensure!(
+            before[..4] == [64, 64, 0, 0],
+            "preflight leaked resources: {before:?}"
+        );
+        let during = stats(address).await?;
+        ensure!(
+            during[..2] == [0, 0] && during[2] > 0,
+            "missing slow readers: {during:?}"
+        );
+        drop(readers);
+        timeout(Duration::from_secs(2), async {
+            loop {
+                let after = stats(address).await?;
+                if after[..4] == before[..4] {
+                    let [bodies, producers, _, _, bytes, frames, active] = after;
+                    ensure!(bytes <= READERS * 16384 && frames <= READERS * 4 && active == READERS, "invalid peaks: {after:?}");
+                    println!("peaks: {bytes} bytes, {frames} frames, {active} producers. Restored: {bodies} bodies, {producers} producers, 0 queued");
+                    return Ok::<_, anyhow::Error>(());
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await.context("permits not restored after disconnect")??;
+    }
     server.kill().await?;
     Ok(())
 }

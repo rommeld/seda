@@ -1,0 +1,108 @@
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering::Relaxed},
+};
+
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+
+#[derive(Debug, Default)]
+struct Gauge {
+    current: AtomicUsize,
+    peak: AtomicUsize,
+}
+
+impl Gauge {
+    fn add(&self, n: usize) {
+        self.peak
+            .fetch_max(self.current.fetch_add(n, Relaxed) + n, Relaxed);
+    }
+}
+
+#[derive(Debug)]
+struct Pool {
+    bodies: Arc<Semaphore>,
+    producers: Arc<Semaphore>,
+    peak_producers: AtomicUsize,
+    frames: Gauge,
+    bytes: Gauge,
+}
+
+#[derive(Clone, Debug)]
+pub struct LiveLimits(Arc<Pool>);
+
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub struct LiveStats {
+    pub available_bodies: usize,
+    pub available_producers: usize,
+    pub peak_producers: usize,
+    pub frames: usize,
+    pub peak_frames: usize,
+    pub bytes: usize,
+    pub peak_bytes: usize,
+}
+
+const PRODUCERS: usize = 64;
+
+impl Default for LiveLimits {
+    fn default() -> Self {
+        Self(Arc::new(Pool {
+            bodies: Arc::new(Semaphore::new(64)),
+            producers: Arc::new(Semaphore::new(PRODUCERS)),
+            peak_producers: AtomicUsize::new(0),
+            frames: Gauge::default(),
+            bytes: Gauge::default(),
+        }))
+    }
+}
+
+impl LiveLimits {
+    pub fn stats(&self) -> LiveStats {
+        let pool = &self.0;
+        LiveStats {
+            available_bodies: pool.bodies.available_permits(),
+            available_producers: pool.producers.available_permits(),
+            peak_producers: pool.peak_producers.load(Relaxed),
+            frames: pool.frames.current.load(Relaxed),
+            peak_frames: pool.frames.peak.load(Relaxed),
+            bytes: pool.bytes.current.load(Relaxed),
+            peak_bytes: pool.bytes.peak.load(Relaxed),
+        }
+    }
+
+    pub fn producer(&self) -> Option<OwnedSemaphorePermit> {
+        let permit = self.0.producers.clone().try_acquire_owned().ok()?;
+        self.0
+            .peak_producers
+            .fetch_max(PRODUCERS - self.0.producers.available_permits(), Relaxed);
+        Some(permit)
+    }
+
+    pub(super) fn body(&self) -> Option<OwnedSemaphorePermit> {
+        self.0.bodies.clone().try_acquire_owned().ok()
+    }
+
+    pub(super) fn charge(&self, permit: OwnedSemaphorePermit) -> Charge {
+        self.0.frames.add(1);
+        self.0.bytes.add(permit.num_permits());
+        Charge {
+            pool: self.0.clone(),
+            permit,
+        }
+    }
+}
+
+#[derive(Debug)]
+pub(super) struct Charge {
+    pool: Arc<Pool>,
+    permit: OwnedSemaphorePermit,
+}
+
+impl Drop for Charge {
+    fn drop(&mut self) {
+        self.pool.frames.current.fetch_sub(1, Relaxed);
+        self.pool
+            .bytes
+            .current
+            .fetch_sub(self.permit.num_permits(), Relaxed);
+    }
+}

@@ -68,7 +68,12 @@ async fn failed_and_missing_writes_do_not_hang_or_expose_errors() {
             }
         }
     });
-    let app = builder.build().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let (stop, stopped) = oneshot::channel();
+    let server = tokio::spawn(seda::serve(listener, builder.build().unwrap(), async {
+        stopped.await.unwrap()
+    }));
     for (room, exit) in [
         (1, HandlerExit::Failed(WriteError::TooLarge)),
         (2, HandlerExit::MissingReply),
@@ -76,13 +81,40 @@ async fn failed_and_missing_writes_do_not_hang_or_expose_errors() {
         (4, HandlerExit::Failed(WriteError::InvalidLine)),
         (5, HandlerExit::Failed(WriteError::TooLarge)),
     ] {
-        let request = Request::get(format!("/rooms/{room}")).body(()).unwrap();
-        let response = timeout(LIMIT, app.dispatch(request)).await.unwrap();
-        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
-        let bytes = response.into_body().collect().await.unwrap().to_bytes();
-        assert!(bytes.is_empty());
+        let mut socket = TcpStream::connect(address).await.unwrap();
+        let request =
+            format!("GET /rooms/{room} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+        socket.write_all(request.as_bytes()).await.unwrap();
+        let mut response = String::new();
+        timeout(LIMIT, socket.read_to_string(&mut response))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(response.starts_with("HTTP/1.1 500 "));
+        assert_eq!(response.matches("HTTP/1.1").count(), 1);
+        assert_eq!(response.split_once("\r\n\r\n").unwrap().1, "");
         assert_eq!(timeout(LIMIT, exits.recv()).await.unwrap(), Some(exit));
     }
+    stop.send(()).unwrap();
+    server.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn returned_public_error_uses_only_the_status_and_reason() {
+    let mut builder = AppBuilder::new();
+    let mut exits = observe(&mut builder);
+    let error = WriteError::Public(StatusCode::FORBIDDEN);
+    builder.writer_route(&SHOW, move |_, _, _| async move { Err(error) });
+    let app = builder.build().unwrap();
+    let reply = app
+        .dispatch(Request::get("/rooms/42").body(()).unwrap())
+        .await;
+    assert_eq!(reply.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        reply.into_body().collect().await.unwrap().to_bytes(),
+        "Forbidden"
+    );
+    assert_eq!(exits.recv().await, Some(HandlerExit::Failed(error)));
 }
 
 #[tokio::test]
@@ -189,9 +221,13 @@ async fn server_owns_work_after_connection_close_and_joins_it_on_shutdown() {
         builder.writer_route(&SEND, move |_, params, writer| {
             let gate = gate.clone();
             async move {
-                writer.text(StatusCode::ACCEPTED, format!("queued {}", params.room)).await?;
+                writer.text(StatusCode::ACCEPTED, "queued".into()).await?;
                 gate.wait().await;
-                Ok(())
+                match params.room {
+                    2 => Err(WriteError::TooLarge),
+                    3 => panic!("late panic"),
+                    _ => Ok(()),
+                }
             }
         });
         let app = builder.build().unwrap();
@@ -202,20 +238,26 @@ async fn server_owns_work_after_connection_close_and_joins_it_on_shutdown() {
             stopped.await.unwrap();
         }));
 
-        for finish in [true, false] {
+        for (room, expected) in [
+            (1, HandlerExit::Completed),
+            (2, HandlerExit::Failed(WriteError::TooLarge)),
+            (3, HandlerExit::Panicked),
+            (4, HandlerExit::Shutdown),
+        ] {
             let mut socket = TcpStream::connect(address).await.unwrap();
-            socket.write_all(b"POST /rooms/42/messages HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await.unwrap();
+            let request = format!("POST /rooms/{room}/messages HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            socket.write_all(request.as_bytes()).await.unwrap();
             let mut reply = String::new();
             socket.read_to_string(&mut reply).await.unwrap();
             let (headers, body) = reply.split_once("\r\n\r\n").unwrap();
             assert!(headers.starts_with("HTTP/1.1 202 "));
             assert!(headers.contains("content-type: text/plain; charset=utf-8"));
-            assert_eq!(body, "queued 42");
+            assert_eq!(body, "queued");
             drop(socket);
             assert!(exits.try_recv().is_err());
-            if finish {
+            if expected != HandlerExit::Shutdown {
                 release.wait().await;
-                assert_eq!(exits.recv().await, Some(HandlerExit::Completed));
+                assert_eq!(exits.recv().await, Some(expected));
             }
         }
         stop.send(()).unwrap();

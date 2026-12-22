@@ -15,6 +15,7 @@ use http::{
 use http_body_util::{BodyExt, combinators::UnsyncBoxBody};
 use hyper::body::{Body, Bytes, Incoming};
 use seda_path::{Pattern, RequestPath};
+use seda_writer::LiveLimits;
 use tower_service::Service;
 
 use crate::{HandlerExit, Prefix, Route, WriteError, Writer, supervisor::Supervisor};
@@ -163,7 +164,7 @@ impl<B: Send + 'static> AppBuilder<B> {
             Box::pin(
                 supervisor
                     .clone()
-                    .dispatch(move |writer| handler(req, params, writer)),
+                    .short(move |writer| handler(req, params, writer)),
             )
         })
     }
@@ -192,6 +193,33 @@ impl<B: Send + 'static> AppBuilder<B> {
             },
         ));
         endpoint
+    }
+
+    /// Register a supervised event stream. Clones of `limits` share the same
+    /// producer and body permits. HEAD uses only `metadata`.
+    #[track_caller]
+    pub fn writer_live<P: Send + 'static, F>(
+        &mut self,
+        route: &Route<P>,
+        limits: LiveLimits,
+        subscribe: impl Fn(Request<B>, P, Writer) -> F + Send + Sync + 'static,
+        metadata: impl Fn(P) -> Response<()> + Send + Sync + 'static,
+    ) -> &mut Endpoint<B>
+    where
+        F: Future<Output = Result<(), WriteError>> + Send + 'static,
+    {
+        let supervisor = self.supervisor.clone();
+        let subscribe = Arc::new(subscribe);
+        self.live(
+            route,
+            move |req, params| {
+                let subscribe = subscribe.clone();
+                supervisor
+                    .clone()
+                    .live(limits.clone(), move |writer| subscribe(req, params, writer))
+            },
+            metadata,
+        )
     }
 
     /// Registers a subscription without ever opening the stream for a HEAD request.

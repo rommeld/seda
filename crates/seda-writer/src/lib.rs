@@ -9,12 +9,22 @@
 //! Persist important jobs before acknowledging them. The caller supervises the
 //! handler and sets the deadline for follow-up work.
 
+use std::{
+    future::poll_fn,
+    sync::Arc,
+    task::{Context, Poll, ready},
+};
+
 use http::{HeaderValue, Response, StatusCode, header::CONTENT_TYPE};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
+
+mod limits;
+pub use limits::{LiveLimits, LiveStats};
 
 const MAX_REPLY: usize = 1024 * 1024;
 const MAX_FRAME: usize = 8 * 1024;
 const QUEUE_FRAMES: usize = 4;
+const QUEUE_BYTES: usize = 16 * 1024;
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq, Clone, Copy)]
 pub enum WriteError {
@@ -26,6 +36,12 @@ pub enum WriteError {
     InvalidLine,
     #[error("a short response cannot start a live stream")]
     NotLive,
+    #[error("live capacity exhausted")]
+    Busy,
+    #[error("stream ended without a finish marker")]
+    Incomplete,
+    #[error("handler rejected the request: {0}")]
+    Public(StatusCode),
 }
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -47,36 +63,69 @@ type Handoff = Result<Response<Body>, WriteError>;
 pub struct Coordinator(oneshot::Receiver<Handoff>);
 pub struct Writer {
     response: oneshot::Sender<Handoff>,
-    short: Option<oneshot::Sender<Result<(), WriteError>>>,
+    receipt: Option<oneshot::Sender<Result<Commit, WriteError>>>,
+    live: Option<LiveLimits>,
+}
+
+pub enum Commit {
+    Full(StatusCode),
+    Live(oneshot::Receiver<()>),
 }
 
 pub fn exchange() -> (Coordinator, Writer) {
+    let (head, mut writer) = short_exchange();
+    writer.live = Some(LiveLimits::default());
+    (head, writer)
+}
+
+pub fn short_exchange() -> (Coordinator, Writer) {
     let (tx, rx) = oneshot::channel();
     (
         Coordinator(rx),
         Writer {
             response: tx,
-            short: None,
+            receipt: None,
+            live: None,
         },
     )
 }
 
 /// Notify the supervisor at handoff, even if the client drops the response
 /// before the coordinator next runs.
-pub fn short_exchange() -> (
+pub fn supervised(
+    live: LiveLimits,
+) -> (
     Coordinator,
     Writer,
-    oneshot::Receiver<Result<(), WriteError>>,
+    oneshot::Receiver<Result<Commit, WriteError>>,
 ) {
-    let (head, mut writer) = exchange();
-    let (tx, rx) = oneshot::channel();
-    writer.short = Some(tx);
-    (head, writer, rx)
+    let (response, head) = oneshot::channel();
+    let (receipt, rx) = oneshot::channel();
+    (
+        Coordinator(head),
+        Writer {
+            response,
+            receipt: Some(receipt),
+            live: Some(live),
+        },
+        rx,
+    )
 }
 
 impl Coordinator {
-    pub async fn receive(self) -> Result<Response<Body>, HandoffError> {
+    pub fn try_receive(&mut self) -> Result<Response<Body>, HandoffError> {
         self.0
+            .try_recv()
+            .map_err(|_| HandoffError::Missing)?
+            .map_err(Into::into)
+    }
+
+    pub async fn receive(mut self) -> Result<Response<Body>, HandoffError> {
+        self.wait().await
+    }
+
+    pub async fn wait(&mut self) -> Result<Response<Body>, HandoffError> {
+        (&mut self.0)
             .await
             .map_err(|_| HandoffError::Missing)?
             .map_err(Into::into)
@@ -103,21 +152,34 @@ impl Writer {
         if text.len() > MAX_REPLY {
             return Err(self.reject(WriteError::TooLarge));
         }
-        self.commit(status, content_type, Body::Full(text))
+        self.commit(status, content_type, Body::Full(text), Commit::Full(status))
     }
 
     /// Hand off the receiver before sending any events. Finish with [`Stream::finish`].
     pub async fn start_sse(self) -> Result<Stream, WriteError> {
-        if self.short.is_some() {
+        let Some(limits) = self.live.clone() else {
             return Err(self.reject(WriteError::NotLive));
-        }
+        };
+        let Some(body) = limits.body() else {
+            return Err(self.reject(WriteError::Busy));
+        };
         let (tx, rx) = mpsc::channel(QUEUE_FRAMES);
+        let (finish, finished) = oneshot::channel();
         self.commit(
             StatusCode::OK,
             "text/event-stream",
-            Body::Events(Events(Some(rx))),
+            Body::Events(Events(Some(Queue {
+                rx,
+                body: Some(body),
+            }))),
+            Commit::Live(finished),
         )?;
-        Ok(Stream(tx))
+        Ok(Stream {
+            tx,
+            finish,
+            bytes: Arc::new(Semaphore::new(QUEUE_BYTES)),
+            limits,
+        })
     }
 
     fn commit(
@@ -125,6 +187,7 @@ impl Writer {
         status: StatusCode,
         content_type: &'static str,
         body: Body,
+        commit: Commit,
     ) -> Result<(), WriteError> {
         let mut response = Response::new(body);
         *response.status_mut() = status;
@@ -135,16 +198,16 @@ impl Writer {
             .response
             .send(Ok(response))
             .map_err(|_| WriteError::Closed);
-        if let Some(short) = self.short {
-            let _ = short.send(result);
+        if let Some(receipt) = self.receipt {
+            let _ = receipt.send(result.map(|()| commit));
         }
         result
     }
 
     fn reject(self, error: WriteError) -> WriteError {
         let _ = self.response.send(Err(error));
-        if let Some(short) = self.short {
-            let _ = short.send(Err(error));
+        if let Some(receipt) = self.receipt {
+            let _ = receipt.send(Err(error));
         }
         error
     }
@@ -152,12 +215,17 @@ impl Writer {
 
 #[derive(Debug)]
 enum Frame {
-    Data(String),
+    Data(String, limits::Charge),
     Finish,
 }
 
-/// One producer. At most four complete frames (32 KiB) can wait in the queue.
-pub struct Stream(mpsc::Sender<Frame>);
+/// Each queue holds at most four frames and 16 KiB, including SSE framing.
+pub struct Stream {
+    tx: mpsc::Sender<Frame>,
+    finish: oneshot::Sender<()>,
+    bytes: Arc<Semaphore>,
+    limits: LiveLimits,
+}
 
 impl Stream {
     pub async fn comment(&mut self, text: &str) -> Result<(), WriteError> {
@@ -175,39 +243,71 @@ impl Stream {
         if text.contains(['\r', '\n']) {
             return Err(WriteError::InvalidLine);
         }
-        let slot = self.0.reserve().await.map_err(|_| WriteError::Closed)?;
-        slot.send(Frame::Data(format!("{prefix}{text}\n\n")));
+        let size = prefix.len() + text.len() + 2;
+        let slot = self.tx.reserve().await.map_err(|_| WriteError::Closed)?;
+        let permit = self
+            .bytes
+            .clone()
+            .acquire_many_owned(size as u32)
+            .await
+            .map_err(|_| WriteError::Closed)?;
+        if self.tx.is_closed() {
+            return Err(WriteError::Closed);
+        }
+        let charge = self.limits.charge(permit);
+        let mut frame = String::with_capacity(size);
+        frame.push_str(prefix);
+        frame.push_str(text);
+        frame.push_str("\n\n");
+        slot.send(Frame::Data(frame, charge));
         Ok(())
     }
 
     /// Only this marker ends the body successfully. Dropping the sender is an error.
     pub async fn finish(self) -> Result<(), WriteError> {
-        self.0
+        self.tx
             .send(Frame::Finish)
             .await
-            .map_err(|_| WriteError::Closed)
+            .map_err(|_| WriteError::Closed)?;
+        let _ = self.finish.send(());
+        Ok(())
     }
 }
 
 #[derive(Debug)]
-pub struct Events(Option<mpsc::Receiver<Frame>>);
+pub struct Events(Option<Queue>);
+
+#[derive(Debug)]
+struct Queue {
+    rx: mpsc::Receiver<Frame>,
+    body: Option<OwnedSemaphorePermit>,
+}
 
 #[derive(Debug, thiserror::Error)]
 #[error("producer stopped without finishing the stream")]
 pub struct IncompleteStream;
 
 impl Events {
+    pub fn take_body_permit(&mut self) -> Option<OwnedSemaphorePermit> {
+        self.0.as_mut()?.body.take()
+    }
+
     pub async fn next(&mut self) -> Result<Option<String>, IncompleteStream> {
-        let Some(rx) = &mut self.0 else {
-            return Ok(None);
+        poll_fn(|cx| self.poll_next(cx)).await
+    }
+
+    pub fn poll_next(
+        &mut self,
+        cx: &mut Context<'_>,
+    ) -> Poll<Result<Option<String>, IncompleteStream>> {
+        let Some(queue) = &mut self.0 else {
+            return Poll::Ready(Ok(None));
         };
-        match rx.recv().await {
-            Some(Frame::Data(bytes)) => Ok(Some(bytes)),
-            Some(Frame::Finish) => {
-                self.0 = None;
-                Ok(None)
-            }
-            None => Err(IncompleteStream),
+        let frame = ready!(queue.rx.poll_recv(cx));
+        if let Some(Frame::Data(bytes, _charge)) = frame {
+            return Poll::Ready(Ok(Some(bytes)));
         }
+        self.0 = None;
+        Poll::Ready(frame.map(|_| None).ok_or(IncompleteStream))
     }
 }
