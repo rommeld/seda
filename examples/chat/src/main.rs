@@ -1,14 +1,20 @@
 use anyhow::{Context, Result};
 use http::StatusCode;
-use seda::{App, AppBuilder, Html, route};
+use seda::{App, AppBuilder, Codec, Method, Prefix, Route, WriteError, Writer, input, route};
+use std::sync::Arc;
 use tokio::net::TcpListener;
+use tower_layer::Layer as _;
 
+mod request_id;
 #[cfg(test)]
 mod tests;
+mod views;
 
 route!(LIST, GET, "/rooms", {});
 route!(SHOW, GET, "/rooms/{room}", { room: u64 });
-const ROOMS: [u64; 2] = [42, 43];
+struct PreviewParams {
+    room: u64,
+}
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
@@ -22,7 +28,7 @@ async fn main() -> Result<()> {
         .with_context(|| format!("failed to bind chat server to {address}"))?;
     println!("Chat rooms: http://{address}{path}");
     let mut interrupt = Ok(());
-    seda::serve(listener, app, async {
+    seda::serve(listener, request_id::Layer.layer(app), async {
         interrupt = tokio::signal::ctrl_c().await;
     })
     .await
@@ -31,51 +37,149 @@ async fn main() -> Result<()> {
 }
 
 fn chat() -> Result<App> {
-    let mut links = String::new();
-    for room in ROOMS {
-        let href = SHOW
-            .href(&ShowParams { room })
-            .with_context(|| format!("failed to generate URL for room {room}"))?;
-        links.push_str(&format!(r#"<li><a href="{href}">Room {room}</a></li>"#));
+    build_chat([42, 43], preview_route("/rooms/{room}/preview")?)
+}
+
+fn preview_route(path: &'static str) -> Result<Route<PreviewParams>, seda::PathError> {
+    Route::new(
+        Method::POST,
+        path,
+        Codec {
+            decode: decode_preview,
+            encode: encode_preview,
+        },
+    )
+}
+
+fn decode_preview(values: &[String]) -> Option<PreviewParams> {
+    Some(PreviewParams {
+        room: values.first()?.parse().ok()?,
+    })
+}
+
+fn encode_preview(params: &PreviewParams) -> Vec<String> {
+    vec![params.room.to_string()]
+}
+
+#[derive(Clone)]
+struct Rooms {
+    repository: Arc<Vec<views::Room>>,
+    preview: Arc<Route<PreviewParams>>,
+}
+
+impl Rooms {
+    fn room(&self, id: u64) -> Result<&views::Room, WriteError> {
+        self.repository
+            .iter()
+            .find(|room| room.id == id)
+            .ok_or(WriteError::Public(StatusCode::NOT_FOUND))
     }
-    let list = format!("<!doctype html><title>Rooms</title><h1>Rooms</h1><ul>{links}</ul>");
+
+    fn page(
+        &self,
+        id: u64,
+        draft: &views::Draft,
+        error: Option<&str>,
+        preview: bool,
+    ) -> Result<seda::Html, WriteError> {
+        let room = self.room(id)?;
+        let action = self
+            .preview
+            .action(&PreviewParams { room: id })
+            .map_err(|_| WriteError::Public(StatusCode::INTERNAL_SERVER_ERROR))?;
+        Ok(views::room(room, &action, draft, error, preview, None))
+    }
+}
+
+fn build_chat(ids: impl IntoIterator<Item = u64>, preview: Route<PreviewParams>) -> Result<App> {
+    let rooms = Rooms {
+        repository: Arc::new(ids.into_iter().map(views::Room::fixture).collect()),
+        preview: Arc::new(preview),
+    };
     let mut builder = AppBuilder::new();
-    builder.writer_route(&LIST, move |_, _, writer| {
-        writer.html(Html::trusted_markup(list.clone()))
-    });
-    builder.writer_route(&SHOW, |_, ShowParams { room }, writer| async move {
-        if !ROOMS.contains(&room) {
-            return writer.text(StatusCode::NOT_FOUND, String::new()).await;
+    builder.scope(Prefix::new("/rooms")?, |req, next| async move {
+        let id = req.extensions().get::<request_id::Id>().cloned();
+        let mut response = next.run(req).await;
+        if let Some(id) = id {
+            response.headers_mut().insert("x-room-request-id", id.0);
         }
-        writer.html(Html::trusted_markup(room_html(room))).await
+        response
     });
+    let list = rooms.clone();
+    builder.writer_route(&LIST, move |_, _, writer| {
+        let rooms = list.clone();
+        async move {
+            let links = rooms
+                .repository
+                .iter()
+                .map(|room| {
+                    SHOW.href(&ShowParams { room: room.id })
+                        .map(|href| (room.id, href))
+                })
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|_| WriteError::Public(StatusCode::INTERNAL_SERVER_ERROR))?;
+            writer.html(views::list(&links)).await
+        }
+    });
+    let show = rooms.clone();
+    builder.writer_route(&SHOW, move |_, ShowParams { room }, writer| {
+        let rooms = show.clone();
+        async move {
+            match rooms.page(room, &views::Draft::default(), None, false) {
+                Ok(html) => writer.html(html).await,
+                Err(WriteError::Public(StatusCode::NOT_FOUND)) => {
+                    writer.text(StatusCode::NOT_FOUND, String::new()).await
+                }
+                Err(error) => Err(error),
+            }
+        }
+    });
+    let submit = rooms.clone();
+    builder
+        .writer_route(&rooms.preview, move |request, params, writer| {
+            let rooms = submit.clone();
+            async move { preview_message(rooms, request, params, writer).await }
+        })
+        .middleware(|mut req, next| async move {
+            let id = req.extensions().get::<request_id::Id>().cloned();
+            if let Some(id) = id {
+                req.extensions_mut().insert(request_id::RoomId(id.0));
+            }
+            next.run(req).await
+        });
     builder.build().context("failed to build chat routes")
 }
 
-fn room_html(room: u64) -> String {
-    format!(
-        r#"<!doctype html>
-<html lang="en">
-<head>
-  <meta charset="utf-8">
-  <title>Room {room}</title>
-</head>
-<body>
-  <main>
-    <h1>Room {room}</h1>
-    <ol aria-label="Messages">
-      <li>Welcome to room {room}!</li>
-    </ol>
-    <form aria-label="Message composer">
-      <fieldset disabled>
-        <label for="message">Message</label>
-        <textarea id="message" name="message"></textarea>
-        <button type="submit">Send</button>
-      </fieldset>
-    </form>
-  </main>
-</body>
-</html>
-"#
-    )
+async fn preview_message(
+    rooms: Rooms,
+    request: http::Request<hyper::body::Incoming>,
+    params: PreviewParams,
+    writer: Writer,
+) -> Result<(), WriteError> {
+    let room = rooms.room(params.room)?;
+    let request_id = request
+        .extensions()
+        .get::<request_id::RoomId>()
+        .map(|id| id.0.clone());
+    let draft: views::Draft = input::form(request, input::FormLimits::default()).await?;
+    let blank = draft.message.trim().is_empty();
+    let error = blank.then_some("Enter a message.");
+    let action = rooms
+        .preview
+        .action(&params)
+        .map_err(|_| WriteError::Public(StatusCode::INTERNAL_SERVER_ERROR))?;
+    let page = views::room(
+        room,
+        &action,
+        &draft,
+        error,
+        !blank,
+        request_id.as_ref().and_then(|id| id.to_str().ok()),
+    );
+    let status = if blank {
+        StatusCode::UNPROCESSABLE_ENTITY
+    } else {
+        StatusCode::OK
+    };
+    writer.html_status(status, page).await
 }

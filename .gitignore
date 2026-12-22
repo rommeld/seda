@@ -29,6 +29,8 @@
 !examples/chat/
 !examples/chat/src/**.rs
 !examples/chat/Cargo.toml
+!examples/chat/check-preview.py
+!examples/chat/verification.md
 
 !src/
 !src/input/
