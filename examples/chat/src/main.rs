@@ -1,122 +1,122 @@
-use std::{
-    net::{Ipv4Addr, SocketAddrV4},
-    sync::Arc,
-};
-
 use anyhow::{Context, Result};
-use http::StatusCode;
-use seda::{App, AppBuilder, Codec, Method, Prefix, Route, WriteError, Writer, input, route};
+use command::{Invalid, SendMessage};
+use http::{Request, StatusCode};
+use repository::{Error, Repository};
+use seda::{App, AppBuilder, Prefix, WriteError, Writer, input, route};
+use session::Sessions;
+use std::{net::Ipv4Addr, path::PathBuf};
 use tokio::net::TcpListener;
 use tower_layer::Layer as _;
-
-use repository::{Repository, Room};
+use views::Draft;
 
 #[cfg(feature = "browser-tests")]
 mod browser;
+mod command;
 mod repository;
 mod request_id;
+mod session;
+#[cfg(test)]
+mod storage_tests;
 #[cfg(test)]
 mod tests;
 mod views;
 
 route!(LIST, GET, "/rooms", {});
-route!(SHOW, GET, "/rooms/{room}", { room: u64 });
-struct PreviewParams {
-    room: u64,
-}
+route!(SHOW, GET, "/rooms/{room}", { room: i64 });
+route!(SEND, POST, "/rooms/{room}/messages", { room: i64 });
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
-    let app = chat()?;
-    let path = LIST
-        .href(&ListParams {})
-        .context("failed to generate room list URL")?;
+    let path = std::env::var_os("SEDA_CHAT_DB")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| "chat.sqlite".into());
+    let repository = Repository::open(&path).await?;
     let port = std::env::var("SEDA_CHAT_PORT")
         .ok()
-        .map(|port| port.parse())
+        .map(|s| s.parse::<u16>())
         .transpose()
         .context("invalid SEDA_CHAT_PORT")?
         .unwrap_or(8080);
-    let address = SocketAddrV4::new(Ipv4Addr::LOCALHOST, port);
-    let listener = TcpListener::bind(address)
-        .await
-        .with_context(|| format!("failed to bind chat server to {address}"))?;
-    let address = listener
-        .local_addr()
-        .context("failed to get chat server address")?;
-    println!("Chat rooms: http://{address}{path}");
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await?;
+    let address = listener.local_addr()?;
+    let app = chat(repository)?;
+    #[cfg(debug_assertions)]
+    eprintln!("Local login: http://{address}/login");
+    println!("Chat rooms: http://{address}/rooms");
     let mut interrupt = Ok(());
     seda::serve(listener, request_id::Layer.layer(app), async {
         interrupt = tokio::signal::ctrl_c().await;
     })
-    .await
-    .context("HTTP accept failed")?;
+    .await?;
     interrupt.context("failed to wait for Ctrl+C")
 }
 
-fn chat() -> Result<App> {
-    build_chat(
-        repository::fixtures(),
-        preview_route("/rooms/{room}/preview")?,
-    )
+fn internal(error: impl std::fmt::Display) -> WriteError {
+    eprintln!("chat: {error}");
+    WriteError::Public(StatusCode::INTERNAL_SERVER_ERROR)
+}
+impl From<Error> for WriteError {
+    fn from(error: Error) -> Self {
+        match error {
+            Error::Denied => Self::Public(StatusCode::NOT_FOUND),
+            Error::Conflict => Self::Public(StatusCode::CONFLICT),
+            Error::Agent => Self::Public(StatusCode::UNPROCESSABLE_ENTITY),
+            Error::Database(e) => internal(e),
+        }
+    }
 }
 
-fn preview_route(path: &'static str) -> Result<Route<PreviewParams>, seda::PathError> {
-    Route::new(
-        Method::POST,
-        path,
-        Codec {
-            decode: decode_preview,
-            encode: encode_preview,
-        },
-    )
-}
-
-fn decode_preview(values: &[String]) -> Option<PreviewParams> {
-    Some(PreviewParams {
-        room: values.first()?.parse().ok()?,
-    })
-}
-
-fn encode_preview(params: &PreviewParams) -> Vec<String> {
-    vec![params.room.to_string()]
+#[cfg(any(debug_assertions, test))]
+fn development(builder: &mut AppBuilder, sessions: Sessions) {
+    use http::{Response, header};
+    route!(LOGIN, GET, "/login", {});
+    route!(SWITCH, POST, "/login/{human}", { human: i64 });
+    builder.writer_route(&LOGIN, |_, _, writer| async move {
+        writer.html(views::login()).await
+    });
+    builder.route(&SWITCH, move |req, SwitchParams { human }| {
+        let host = req
+            .headers()
+            .get(header::HOST)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default();
+        let local = host
+            .parse::<std::net::SocketAddr>()
+            .is_ok_and(|addr| addr.ip().is_loopback());
+        let same_origin = req
+            .headers()
+            .get(header::ORIGIN)
+            .is_none_or(|v| v == format!("http://{host}").as_str());
+        let response = if local && same_origin && (1..=3).contains(&human) {
+            Response::builder()
+                .status(StatusCode::SEE_OTHER)
+                .header(header::LOCATION, "/rooms")
+                .header(header::SET_COOKIE, sessions.login(req.headers(), human))
+        } else {
+            Response::builder().status(StatusCode::FORBIDDEN)
+        };
+        async move {
+            response
+                .body(http_body_util::Empty::<hyper::body::Bytes>::new())
+                .expect("login headers")
+        }
+    });
 }
 
 #[derive(Clone)]
 struct Rooms {
     repository: Repository,
-    preview: Arc<Route<PreviewParams>>,
+    sessions: Sessions,
 }
 
-impl Rooms {
-    fn room(&self, id: u64) -> Result<&Room, WriteError> {
-        self.repository
-            .room(id)
-            .ok_or(WriteError::Public(StatusCode::NOT_FOUND))
-    }
-
-    fn page(
-        &self,
-        id: u64,
-        draft: &views::Draft,
-        error: Option<&str>,
-        preview: bool,
-    ) -> Result<seda::Html, WriteError> {
-        let room = self.room(id)?;
-        let action = self
-            .preview
-            .action(&PreviewParams { room: id })
-            .map_err(|_| WriteError::Public(StatusCode::INTERNAL_SERVER_ERROR))?;
-        Ok(views::room(room, &action, draft, error, preview, None))
-    }
-}
-
-fn build_chat(repository: Repository, preview: Route<PreviewParams>) -> Result<App> {
+fn chat(repository: Repository) -> Result<App> {
     let rooms = Rooms {
         repository,
-        preview: Arc::new(preview),
+        sessions: Sessions::default(),
     };
     let mut builder = AppBuilder::new();
+    #[cfg(any(debug_assertions, test))]
+    development(&mut builder, rooms.sessions.clone());
     #[cfg(feature = "browser-tests")]
     browser::routes(&mut builder);
     builder.scope(Prefix::new("/rooms")?, |req, next| async move {
@@ -125,47 +125,47 @@ fn build_chat(repository: Repository, preview: Route<PreviewParams>) -> Result<A
         if let Some(id) = id {
             response.headers_mut().insert("x-room-request-id", id.0);
         }
+        response.headers_mut().insert(
+            http::header::CACHE_CONTROL,
+            http::HeaderValue::from_static("no-store"),
+        );
         response
     });
     let list = rooms.clone();
-    builder.writer_route(&LIST, move |_, _, writer| {
+    builder.writer_route(&LIST, move |req, _, writer| {
         let rooms = list.clone();
         async move {
-            let links = rooms
-                .repository
-                .rooms()
-                .iter()
-                .map(|room| {
-                    SHOW.href(&ShowParams { room: room.id })
-                        .map(|href| (room.id, href))
-                })
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(|_| WriteError::Public(StatusCode::INTERNAL_SERVER_ERROR))?;
+            let session = rooms.sessions.require(req.headers())?;
+            let mut links = vec![];
+            for room in rooms.repository.rooms(session.human).await? {
+                links.push((room, SHOW.href(&ShowParams { room }).map_err(internal)?));
+            }
             writer.html(views::list(&links)).await
         }
     });
     let show = rooms.clone();
-    builder.writer_route(&SHOW, move |_, ShowParams { room }, writer| {
+    builder.writer_route(&SHOW, move |req, ShowParams { room }, writer| {
         let rooms = show.clone();
         async move {
-            match rooms.page(room, &views::Draft::default(), None, false) {
-                Ok(html) => writer.html(html).await,
-                Err(WriteError::Public(StatusCode::NOT_FOUND)) => {
-                    writer.text(StatusCode::NOT_FOUND, String::new()).await
-                }
-                Err(error) => Err(error),
-            }
+            let session = rooms.sessions.require(req.headers())?;
+            let timeline = rooms.repository.room(room, session.human).await?;
+            let action = SEND.action(&SendParams { room }).map_err(internal)?;
+            let draft = Draft {
+                submission_key: session::token(),
+                csrf: session.csrf,
+                ..Default::default()
+            };
+            writer
+                .html(views::room(&timeline, &action, &draft, None, None))
+                .await
         }
     });
-    let submit = rooms.clone();
     builder
-        .writer_route(&rooms.preview, move |request, params, writer| {
-            let rooms = submit.clone();
-            async move { preview_message(rooms, request, params, writer).await }
+        .writer_route(&SEND, move |req, params, writer| {
+            rooms.clone().send(req, params, writer)
         })
         .middleware(|mut req, next| async move {
-            let id = req.extensions().get::<request_id::Id>().cloned();
-            if let Some(id) = id {
+            if let Some(id) = req.extensions().get::<request_id::Id>().cloned() {
                 req.extensions_mut().insert(request_id::RoomId(id.0));
             }
             next.run(req).await
@@ -173,36 +173,58 @@ fn build_chat(repository: Repository, preview: Route<PreviewParams>) -> Result<A
     builder.build().context("failed to build chat routes")
 }
 
-async fn preview_message(
-    rooms: Rooms,
-    request: http::Request<hyper::body::Incoming>,
-    params: PreviewParams,
-    writer: Writer,
-) -> Result<(), WriteError> {
-    let room = rooms.room(params.room)?;
-    let request_id = request
-        .extensions()
-        .get::<request_id::RoomId>()
-        .map(|id| id.0.clone());
-    let draft: views::Draft = input::form(request, input::FormLimits::default()).await?;
-    let blank = draft.message.trim().is_empty();
-    let error = blank.then_some("Enter a message.");
-    let action = rooms
-        .preview
-        .action(&params)
-        .map_err(|_| WriteError::Public(StatusCode::INTERNAL_SERVER_ERROR))?;
-    let page = views::room(
-        room,
-        &action,
-        &draft,
-        error,
-        !blank,
-        request_id.as_ref().and_then(|id| id.to_str().ok()),
-    );
-    let status = if blank {
-        StatusCode::UNPROCESSABLE_ENTITY
-    } else {
-        StatusCode::OK
-    };
-    writer.html_status(status, page).await
+impl Rooms {
+    async fn send(
+        self,
+        req: Request<hyper::body::Incoming>,
+        params: SendParams,
+        writer: Writer,
+    ) -> Result<(), WriteError> {
+        let session = self.sessions.require(req.headers())?;
+        let room = params.room;
+        self.repository.authorize(room, session.human).await?;
+        let id = req
+            .extensions()
+            .get::<request_id::RoomId>()
+            .map(|id| id.0.clone());
+        let mut draft: Draft = input::form(req, input::FormLimits::default()).await?;
+        if draft.csrf != session.csrf {
+            return Err(WriteError::Public(StatusCode::FORBIDDEN));
+        }
+        let cmd = match SendMessage::validate(
+            room,
+            session.human,
+            &draft.submission_key,
+            &draft.message,
+            std::mem::take(&mut draft.agent_id),
+            &[],
+        ) {
+            Ok(cmd) => cmd,
+            Err(Invalid::Key) => return Err(WriteError::Public(StatusCode::BAD_REQUEST)),
+            Err(Invalid::TooLarge) => {
+                return Err(WriteError::Public(StatusCode::PAYLOAD_TOO_LARGE));
+            }
+            Err(Invalid::Draft(error)) => {
+                let timeline = self.repository.room(room, session.human).await?;
+                let action = SEND.action(&params).map_err(internal)?;
+                let html = views::room(
+                    &timeline,
+                    &action,
+                    &draft,
+                    Some(error),
+                    id.as_ref().and_then(|id| id.to_str().ok()),
+                );
+                return writer
+                    .html_status(StatusCode::UNPROCESSABLE_ENTITY, html)
+                    .await;
+            }
+        };
+        let location = SHOW
+            .href(&ShowParams { room })
+            .map_err(internal)?
+            .parse()
+            .map_err(internal)?;
+        self.repository.send(&cmd).await?;
+        writer.see_other(location).await
+    }
 }

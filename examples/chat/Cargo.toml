@@ -8,13 +8,17 @@ publish = false
 workspace = true
 
 [features]
-browser-tests = ["dep:futures-util", "dep:http-body-util", "tokio/sync"]
+browser-tests = ["dep:futures-util", "tokio/sync"]
 
 [dependencies]
 anyhow = "1"
+getrandom = "0.4"
+sha2 = "0.11"
+sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "sqlite", "migrate", "macros"] }
+thiserror.workspace = true
 futures-util = { version = "0.3", default-features = false, optional = true }
 http = "1"
-http-body-util = { version = "0.1", optional = true }
+http-body-util = "0.1"
 hyper = "1"
 maud.workspace = true
 seda = { path = "../.." }
@@ -24,6 +28,7 @@ tower-layer = "0.3"
 tower-service = "0.3"
 
 [dev-dependencies]
+tempfile = "3"
 http-bytes = { version = "0.1", default-features = false }
 scraper = { version = "0.29", default-features = false }
 tokio = { version = "1", features = ["io-util", "sync", "time"] }

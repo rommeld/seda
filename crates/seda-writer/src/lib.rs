@@ -174,6 +174,15 @@ impl Writer {
         self.reply(status, "text/plain; charset=utf-8", text)
     }
 
+    pub async fn see_other(self, location: HeaderValue) -> Result<(), WriteError> {
+        let mut response = Response::new(Body::Full(String::new()));
+        *response.status_mut() = StatusCode::SEE_OTHER;
+        response
+            .headers_mut()
+            .insert(http::header::LOCATION, location);
+        self.handoff(Ok(response), Ok(Commit::Full(StatusCode::SEE_OTHER)))
+    }
+
     fn reply(
         self,
         status: StatusCode,

@@ -32,6 +32,8 @@
 !examples/
 !examples/chat/
 !examples/chat/src/**.rs
+!examples/chat/migrations/
+!examples/chat/migrations/*.sql
 !examples/chat/Cargo.toml
 !examples/chat/pyproject.toml
 !examples/chat/uv.lock

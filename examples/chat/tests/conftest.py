@@ -36,12 +36,12 @@ def chat_binary():
 
 
 @pytest.fixture
-def chat_url(chat_binary, output_path):
+def chat_url(chat_binary, output_path, tmp_path):
     log_path = Path(output_path) / "server.log"
     log_path.parent.mkdir(parents=True, exist_ok=True)
     with log_path.open("w") as log, subprocess.Popen(
         [chat_binary],
-        env={**os.environ, "SEDA_CHAT_PORT": "0"},
+        env={**os.environ, "SEDA_CHAT_PORT": "0", "SEDA_CHAT_DB": str(tmp_path / "chat.sqlite")},
         stdout=subprocess.PIPE,
         stderr=log,
         text=True,
@@ -76,9 +76,9 @@ def browser_context_args(chat_url):
 
 
 @pytest.fixture
-def context(context, chat_url):
+def new_context(new_context, chat_url):
     def restrict(page):
-        session = context.new_cdp_session(page)
+        session = page.context.new_cdp_session(page)
 
         def check(event):
             params = {"requestId": event["requestId"]}
@@ -91,8 +91,12 @@ def context(context, chat_url):
         session.on("Fetch.requestPaused", check)
         session.send("Fetch.enable")
 
-    context.on("page", restrict)
-    return context
+    def profile():
+        context = new_context()
+        context.on("page", restrict)
+        return context
+
+    return profile
 
 
 def pytest_addoption(parser):

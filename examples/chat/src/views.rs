@@ -1,24 +1,29 @@
 use maud::{DOCTYPE, html};
 use seda::{Action, Html};
 
-use crate::repository::{Room, State};
+use crate::repository::Room;
 
 #[derive(Default, serde::Deserialize)]
 pub struct Draft {
     pub message: String,
+    pub submission_key: String,
     #[serde(default)]
-    pub agent_id: Vec<u64>,
+    pub csrf: String,
+    #[serde(default)]
+    pub agent_id: Vec<i64>,
 }
 
-impl State {
-    fn label(self) -> &'static str {
-        match self {
-            Self::Queued => "Queued",
-            Self::Streaming => "Streaming",
-            Self::Complete => "Complete",
-            Self::Failed => "Failed",
-        }
-    }
+#[cfg(any(debug_assertions, test))]
+pub fn login() -> Html {
+    layout(
+        "Local login",
+        Html::from_maud(html! {
+            h1 {"Local login"}
+            @for (id,name) in [(1,"Alice"),(2,"Bob"),(3,"Eve")] {
+                form method="post" action=(format!("/login/{id}")) {button type="submit" {(name)}}
+            }
+        }),
+    )
 }
 
 fn layout(title: &str, content: Html) -> Html {
@@ -28,7 +33,7 @@ fn layout(title: &str, content: Html) -> Html {
     } })
 }
 
-pub fn list(links: &[(u64, String)]) -> Html {
+pub fn list(links: &[(i64, String)]) -> Html {
     layout(
         "Rooms",
         Html::from_maud(html! {
@@ -43,7 +48,6 @@ pub fn room(
     action: &Action,
     draft: &Draft,
     error: Option<&str>,
-    preview: bool,
     request_id: Option<&str>,
 ) -> Html {
     let title = format!("Room {}", room.id);
@@ -53,9 +57,6 @@ pub fn room(
             h1 { (&title) }
             (timeline(room))
             (composer(action, draft, error))
-            @if preview {
-                section id="preview" aria-label="Message preview" { h2 { "Preview" } (message_content("Alice", &draft.message)) }
-            }
             @if let Some(id) = request_id { small id="request-id" { (id) } }
         }),
     )
@@ -65,8 +66,8 @@ fn timeline(room: &Room) -> Html {
     Html::from_maud(html! {
         ol aria-label="Messages" { @for message in &room.messages {
             li id=(format!("message-{}-{}", room.id, message.sequence)) {
-                (message_content(message.author, &message.body))
-                span { (message.state.label()) }
+                (message_content(&message.author, &message.body))
+                span { (&message.state) }
             }
         } }
     })
@@ -85,17 +86,9 @@ fn composer(action: &Action, draft: &Draft, error: Option<&str>) -> Html {
                 ("\n") (&draft.message)
             }
             @if let Some(error) = error { p id="message-error" { (error) } }
-            fieldset {
-                legend { "Agents" }
-                @for id in [2, 7] { label {
-                    input type="checkbox" name="agent_id" value=(id) checked[draft.agent_id.contains(&id)];
-                    "Agent " (id)
-                } }
-                @for id in draft.agent_id.iter().filter(|id| ![2, 7].contains(id)) {
-                    input type="hidden" name="agent_id" value=(id);
-                }
-            }
-            button type="submit" { "Preview" }
+            input type="hidden" name="submission_key" value=(&draft.submission_key);
+            input type="hidden" name="csrf" value=(&draft.csrf);
+            button type="submit" { "Send" }
         }
     })
 }
