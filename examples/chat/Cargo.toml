@@ -7,9 +7,14 @@ publish = false
 [lints]
 workspace = true
 
+[features]
+browser-tests = ["dep:futures-util", "dep:http-body-util", "tokio/sync"]
+
 [dependencies]
 anyhow = "1"
+futures-util = { version = "0.3", default-features = false, optional = true }
 http = "1"
+http-body-util = { version = "0.1", optional = true }
 hyper = "1"
 maud.workspace = true
 seda = { path = "../.." }

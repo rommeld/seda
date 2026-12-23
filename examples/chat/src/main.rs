@@ -11,6 +11,8 @@ use tower_layer::Layer as _;
 
 use repository::{Repository, Room};
 
+#[cfg(feature = "browser-tests")]
+mod browser;
 mod repository;
 mod request_id;
 #[cfg(test)]
@@ -115,6 +117,8 @@ fn build_chat(repository: Repository, preview: Route<PreviewParams>) -> Result<A
         preview: Arc::new(preview),
     };
     let mut builder = AppBuilder::new();
+    #[cfg(feature = "browser-tests")]
+    browser::routes(&mut builder);
     builder.scope(Prefix::new("/rooms")?, |req, next| async move {
         let id = req.extensions().get::<request_id::Id>().cloned();
         let mut response = next.run(req).await;
