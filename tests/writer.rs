@@ -154,3 +154,48 @@ async fn dropping_a_full_body_wakes_the_blocked_sender() {
         Err(WriteError::Closed)
     );
 }
+
+#[tokio::test]
+async fn encoded_events_cross_frames_without_changing_bytes() {
+    let (head, writer) = exchange();
+    let mut stream = writer.start_sse().await.unwrap();
+    let Body::Events(mut body) = receive(head).await.unwrap().into_body() else {
+        panic!()
+    };
+    assert_eq!(
+        stream.encoded_event("data: a\n\ndata: b\n\n").await,
+        Err(WriteError::InvalidLine)
+    );
+    let event = format!("event: snapshot\ndata: {}\n\n", "é".repeat(17000));
+    let (sent, received) = tokio::join!(
+        async {
+            stream.encoded_event(&event).await.unwrap();
+            stream.finish().await
+        },
+        async {
+            let mut text = String::new();
+            while let Some(frame) = body.next().await.unwrap() {
+                assert!(frame.len() <= 8192);
+                text.push_str(&frame);
+            }
+            text
+        }
+    );
+    sent.unwrap();
+    assert_eq!(received, event);
+
+    let (head, writer) = exchange();
+    let mut stream = writer.start_sse().await.unwrap();
+    let response = receive(head).await.unwrap();
+    let send = stream.encoded_event(&event);
+    tokio::pin!(send);
+    assert!(
+        std::future::poll_fn(|cx| std::task::Poll::Ready(send.as_mut().poll(cx).is_pending()))
+            .await
+    );
+    drop(response);
+    assert_eq!(
+        timeout(Duration::from_secs(1), send).await.unwrap(),
+        Err(WriteError::Closed)
+    );
+}

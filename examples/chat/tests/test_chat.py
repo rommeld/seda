@@ -117,7 +117,7 @@ def test_whitespace_validation_preserves_draft(page: Page):
 
 
 def open_live_timeline(page: Page):
-    assert page.goto("/rooms/42/live", wait_until="commit").status == 200
+    assert page.goto("/stream-fixture", wait_until="commit").status == 200
     items = page.get_by_role("list", name="Live messages").get_by_role("listitem")
     expect(items.first).to_be_visible()
     expect(items).to_have_text(["First message"])
@@ -133,7 +133,7 @@ def test_incremental_timeline(page: Page):
 
 def test_interrupt_timeline(page: Page):
     open_live_timeline(page)
-    with page.expect_event("requestfailed", lambda req: req.url.endswith("/live")):
+    with page.expect_event("requestfailed", lambda req: req.url.endswith("/stream-fixture")):
         assert page.goto("/rooms/43").status == 200
     expect(page).to_have_url("/rooms/43")
     expect(page.get_by_role("heading", name="Room 43")).to_be_visible()

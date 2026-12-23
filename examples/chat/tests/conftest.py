@@ -65,10 +65,10 @@ def chat_url(chat_binary, output_path, tmp_path):
 
 
 @pytest.fixture
-def browser_context_args(chat_url):
+def browser_context_args(chat_url, request):
     return {
         "base_url": chat_url,
-        "java_script_enabled": False,
+        "java_script_enabled": request.node.get_closest_marker("live_chat") is not None,
         "service_workers": "block",
         "locale": "en-US",
         "timezone_id": "UTC",
@@ -77,23 +77,30 @@ def browser_context_args(chat_url):
 
 @pytest.fixture
 def new_context(new_context, chat_url):
-    def restrict(page):
-        session = page.context.new_cdp_session(page)
-
-        def check(event):
-            params = {"requestId": event["requestId"]}
-            if event["request"]["url"].startswith(chat_url + "/"):
-                session.send("Fetch.continueRequest", params)
-            else:
-                session.send("Fetch.failRequest", {**params, "errorReason": "BlockedByClient"})
-
-        # Unlike Playwright routes, Chromium pauses each redirect hop.
-        session.on("Fetch.requestPaused", check)
-        session.send("Fetch.enable")
-
-    def profile():
+    def profile(intercept=None):
         context = new_context()
-        context.on("page", restrict)
+        new_page = context.new_page
+
+        def restrict(page):
+            session = page.context.new_cdp_session(page)
+
+            def check(event):
+                params = {"requestId": event["requestId"]}
+                if not event["request"]["url"].startswith(chat_url + "/"):
+                    session.send("Fetch.failRequest", {**params, "errorReason": "BlockedByClient"})
+                elif not intercept or not intercept(session, event):
+                    session.send("Fetch.continueRequest", params)
+
+            # Unlike Playwright routes, Chromium pauses each redirect hop.
+            session.on("Fetch.requestPaused", check)
+            session.send("Fetch.enable")
+
+        def guarded_page():
+            page = new_page()
+            restrict(page)
+            return page
+
+        context.new_page = guarded_page
         return context
 
     return profile

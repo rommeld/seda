@@ -1,5 +1,5 @@
 use super::{
-    chat,
+    build_chat,
     repository::{Gate, Repository},
     request_id,
     storage_tests::{database, state},
@@ -25,6 +25,7 @@ use tower_service::Service;
 const FORM: &str = "application/x-www-form-urlencoded";
 const SHOW: &str = "/rooms/42";
 const SEND: &str = "/rooms/42/messages";
+const LIVE: &str = "/rooms/42/live";
 const LIMIT: Duration = Duration::from_secs(5);
 
 struct Server {
@@ -63,12 +64,16 @@ impl Reply {
 
 impl Server {
     async fn start(repo: Repository) -> Self {
+        Self::with_limits(repo, seda::LiveLimits::default()).await
+    }
+
+    async fn with_limits(repo: Repository, limits: seda::LiveLimits) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let (stop, stopped) = oneshot::channel();
         let task = tokio::spawn(seda::serve(
             listener,
-            request_id::Layer.layer(chat(repo).unwrap()),
+            request_id::Layer.layer(build_chat(repo, limits).unwrap()),
             async {
                 let _ = stopped.await;
             },
@@ -80,11 +85,21 @@ impl Server {
         timeout(LIMIT, self.task).await.unwrap().unwrap().unwrap();
     }
     async fn request(&self, path: &str, cookie: &str, post: Option<(&str, &str)>) -> TcpStream {
-        let addr = self.addr;
         let method = if post.is_some() { "POST" } else { "GET" };
+        self.request_with(method, path, cookie, post, "").await
+    }
+    async fn request_with(
+        &self,
+        method: &str,
+        path: &str,
+        cookie: &str,
+        post: Option<(&str, &str)>,
+        headers: &str,
+    ) -> TcpStream {
+        let addr = self.addr;
         let (media, body) = post.unwrap_or((FORM, ""));
         let request = format!(
-            "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\nCookie: {cookie}\r\nContent-Type: {media}\r\nContent-Length: {}\r\n\r\n{body}",
+            "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\nCookie: {cookie}\r\n{headers}Content-Type: {media}\r\nContent-Length: {}\r\n\r\n{body}",
             body.len()
         );
         let mut stream = TcpStream::connect(addr).await.unwrap();
@@ -113,6 +128,20 @@ impl Server {
     async fn submit(&self, cookie: &str, body: &str) -> Reply {
         self.exchange(SEND, cookie, Some((FORM, body))).await
     }
+
+    async fn datastar(&self, cookie: &str, body: &str) -> Reply {
+        read(
+            self.request_with(
+                "POST",
+                SEND,
+                cookie,
+                Some((FORM, body)),
+                "Datastar-Request: true\r\n",
+            )
+            .await,
+        )
+        .await
+    }
 }
 
 async fn read(mut socket: TcpStream) -> Reply {
@@ -121,7 +150,11 @@ async fn read(mut socket: TcpStream) -> Reply {
         .await
         .unwrap()
         .unwrap();
-    let (head, body) = http_bytes::parse_response_header_easy(&bytes)
+    parse_reply(&bytes)
+}
+
+fn parse_reply(bytes: &[u8]) -> Reply {
+    let (head, body) = http_bytes::parse_response_header_easy(bytes)
         .unwrap()
         .unwrap();
     let mut headers = http::HeaderMap::new();
@@ -138,6 +171,239 @@ async fn read(mut socket: TcpStream) -> Reply {
     }
 }
 
+struct EventStream {
+    socket: BufReader<TcpStream>,
+    pending: Vec<u8>,
+}
+
+impl EventStream {
+    async fn open(server: &Server, cookie: &str) -> Self {
+        let mut socket = BufReader::new(server.request(LIVE, cookie, None).await);
+        let mut headers = Vec::new();
+        while !headers.ends_with(b"\r\n\r\n") {
+            assert_ne!(
+                timeout(LIMIT, socket.read_until(b'\n', &mut headers))
+                    .await
+                    .unwrap()
+                    .unwrap(),
+                0
+            );
+        }
+        let reply = parse_reply(&headers);
+        assert_eq!(reply.status, 200);
+        assert_eq!(reply.headers["content-type"], "text/event-stream");
+        assert_eq!(reply.headers["cache-control"], "no-store");
+        assert_eq!(reply.headers["transfer-encoding"], "chunked");
+        Self {
+            socket,
+            pending: vec![],
+        }
+    }
+
+    async fn next(&mut self) -> Option<String> {
+        timeout(LIMIT, self.read_event()).await.unwrap()
+    }
+
+    async fn read_event(&mut self) -> Option<String> {
+        loop {
+            if let Some(end) = self.pending.windows(2).position(|bytes| bytes == b"\n\n") {
+                return Some(String::from_utf8(self.pending.drain(..end + 2).collect()).unwrap());
+            }
+            let mut size = String::new();
+            self.socket.read_line(&mut size).await.unwrap();
+            let size = usize::from_str_radix(size.trim(), 16).unwrap();
+            if size == 0 {
+                assert!(self.pending.is_empty());
+                return None;
+            }
+            let mut chunk = vec![0; size + 2];
+            self.socket.read_exact(&mut chunk).await.unwrap();
+            assert_eq!(&chunk[size..], b"\r\n");
+            self.pending.extend(&chunk[..size]);
+        }
+    }
+}
+
+#[tokio::test]
+async fn datastar_send_replies_only_to_the_composer() {
+    let (_file, repo) = database().await;
+    let server = Server::start(repo.clone()).await;
+    let alice = server.login(1).await;
+    let bob = server.login(2).await;
+    let page = server.room(&alice).await;
+    let invalid = server.datastar(&alice, &page.form("%0A+%09")).await;
+    assert_eq!(invalid.status, 200);
+    assert_eq!(invalid.headers["content-type"], "text/event-stream");
+    assert!(invalid.body.contains("Enter a message."));
+    assert!(invalid.body.contains(&page.field("submission_key")));
+    assert_eq!(state(&repo).await, (2, 0, 1, 0, 0, 0));
+    let form = page.form("hello");
+    assert_eq!(server.datastar(&bob, &form).await.status, 403);
+    for _ in 0..2 {
+        let reply = server.datastar(&alice, &form).await;
+        assert_eq!(reply.status, 200);
+        assert!(
+            reply
+                .body
+                .starts_with("event: datastar-patch-elements\ndata: mode replace\n")
+        );
+        assert!(reply.body.contains("id=\"composer\""));
+        assert!(!reply.body.contains(&page.field("submission_key")));
+        assert!(!reply.body.contains("timeline"));
+        assert!(!reply.body.contains("hello"));
+    }
+    assert_eq!(
+        server
+            .datastar(&alice, &page.form("different"))
+            .await
+            .status,
+        409
+    );
+    assert_eq!(state(&repo).await, (3, 1, 2, 1, 0, 0));
+    server.close().await;
+}
+
+#[tokio::test]
+async fn live_initial_snapshot_wins_subscription_race_and_emits_exact_bytes() {
+    let (_file, mut repo) = database().await;
+    let gate = Gate::default();
+    repo.before_snapshot = Some(gate.clone());
+    let limits = seda::LiveLimits::default();
+    let server = Server::with_limits(repo.clone(), limits.clone()).await;
+    let alice = server.login(1).await;
+    let page = server.room(&alice).await;
+    let mut live = EventStream::open(&server, &alice).await;
+    timeout(LIMIT, gate.reached.notified()).await.unwrap();
+    assert_eq!(repo.subscribers(42), 1);
+    server
+        .submit(
+            &alice,
+            &page.form("line%0A%0Aevent%3A+fake%0D%22%3Cbutton%3Esend%3C%2Fbutton%3E"),
+        )
+        .await
+        .redirect();
+    gate.resume.notify_one();
+    let event = live.next().await.unwrap();
+    assert_eq!(
+        event,
+        concat!(
+            "event: datastar-patch-elements\n",
+            "data: elements <ol id=\"timeline\" aria-label=\"Messages\" style=\"max-height: 24rem; overflow: auto\">",
+            "<li id=\"message-42-1\"><strong>System</strong><p style=\"white-space: pre-wrap\">Welcome to room 42!</p><span>Complete</span></li>",
+            "<li id=\"message-42-2\"><strong>Alice</strong><p style=\"white-space: pre-wrap\">line\n",
+            "data: elements \n",
+            "data: elements event: fake\n",
+            "data: elements &quot;&lt;button&gt;send&lt;/button&gt;</p><span>Complete</span></li></ol>\n\n",
+        )
+    );
+    assert_eq!(
+        live.next().await.unwrap(),
+        "event: datastar-patch-signals\ndata: signals {\"chatCurrent\":true}\n\n"
+    );
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(15)).await;
+    tokio::time::resume();
+    assert_eq!(live.next().await.unwrap(), ": keepalive\n\n");
+
+    for letter in ['a', 'b', 'c'] {
+        let body = server
+            .room(&alice)
+            .await
+            .form(&letter.to_string().repeat(4000));
+        server.submit(&alice, &body).await.redirect();
+    }
+    let mut count = 2;
+    while count < 5 {
+        let event = live.next().await.unwrap();
+        let updated = event.matches("id=\"message-42-").count();
+        assert!(updated > count);
+        assert_eq!(event.matches("event: datastar-").count(), 1);
+        count = updated;
+        if count == 5 {
+            assert!(event.len() > 8192);
+        }
+    }
+    drop(live);
+    timeout(LIMIT, async {
+        while repo.subscribers(42) != 0
+            || limits.stats().available_producers != 64
+            || limits.stats().available_bodies != 64
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    server.close().await;
+}
+
+#[tokio::test]
+async fn live_denial_and_head_never_subscribe_and_revocation_ends_the_stream() {
+    let (_file, repo) = database().await;
+    let limits = seda::LiveLimits::default();
+    let server = Server::with_limits(repo.clone(), limits.clone()).await;
+    let alice = server.login(1).await;
+    let bob = server.login(2).await;
+    let eve = server.login(3).await;
+    let head = read(server.request_with("HEAD", LIVE, &alice, None, "").await).await;
+    assert_eq!(head.status, 200);
+    assert_eq!(head.headers["content-type"], "text/event-stream");
+    assert!(head.body.is_empty());
+    for cookie in [&eve, ""] {
+        let denied = server.exchange(LIVE, cookie, None).await;
+        assert_eq!(denied.status, 204);
+        assert!(denied.body.is_empty());
+    }
+    let permits: Vec<_> = (0..64).map(|_| limits.producer().unwrap()).collect();
+    assert_eq!(server.exchange(LIVE, &alice, None).await.status, 503);
+    assert_eq!(repo.subscribers(42), 0);
+    drop(permits);
+    let mut stream = EventStream::open(&server, &bob).await;
+    assert!(stream.next().await.unwrap().contains("Welcome to room 42!"));
+    assert!(stream.next().await.unwrap().contains("chatCurrent"));
+    sqlx::query("DELETE FROM members WHERE room=42 AND human=2")
+        .execute(&repo.pool)
+        .await
+        .unwrap();
+    server
+        .submit(&alice, &server.room(&alice).await.form("private"))
+        .await
+        .redirect();
+    assert_eq!(
+        stream.next().await.unwrap(),
+        "event: datastar-patch-signals\ndata: signals {\"chatAccessLost\":true}\n\n"
+    );
+    assert_eq!(stream.next().await, None);
+    assert_eq!(repo.subscribers(42), 0);
+    assert_eq!(server.exchange(LIVE, &bob, None).await.status, 204);
+    server.close().await;
+}
+
+fn assert_room_markup(reply: &Reply) {
+    let dom = Html::parse_document(&reply.body);
+    for (selector, count) in [
+        ("#room-42[data-init][data-live-url='/rooms/42/live']", 1),
+        ("[data-init]", 1),
+        ("#room-42 > #timeline", 1),
+        (
+            "#room-42 > #composer[method=POST][action='/rooms/42/messages']",
+            1,
+        ),
+        ("#room-42 > div > #connection", 1),
+        (
+            "#timeline form, #timeline script, #timeline input, #timeline [data-init]",
+            0,
+        ),
+        ("head > script[type=module][src^='/assets/']", 1),
+    ] {
+        assert_eq!(
+            dom.select(&Selector::parse(selector).unwrap()).count(),
+            count,
+            "{selector}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn concurrent_native_submissions_and_profile_refresh() {
     let (_file, repo) = database().await;
@@ -145,11 +411,7 @@ async fn concurrent_native_submissions_and_profile_refresh() {
     let alice = s.login(1).await;
     let bob = s.login(2).await;
     let first = s.room(&alice).await;
-    assert!(
-        first
-            .body
-            .contains(r#"method="POST" action="/rooms/42/messages""#)
-    );
+    assert_room_markup(&first);
     assert_eq!(
         first.headers["x-request-id"],
         first.headers["x-room-request-id"]
@@ -234,6 +496,7 @@ async fn rejected_forms_never_allocate() {
     }
     let invalid = s.submit(&alice, &page.form("%0A+%09")).await;
     assert_eq!(invalid.status, 422);
+    assert_room_markup(&invalid);
     assert_eq!(invalid.field("submission_key"), key);
     assert!(invalid.body.contains("\n \t</textarea>"));
     assert_eq!(state(&repo).await, (2, 0, 1, 0, 0, 0));

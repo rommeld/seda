@@ -3,12 +3,75 @@ use sqlx::{
     SqliteConnection, SqlitePool,
     sqlite::{SqliteConnectOptions, SqliteJournalMode},
 };
-use std::path::Path;
+use std::{
+    collections::{HashMap, hash_map::Entry},
+    path::Path,
+    sync::{Arc, Mutex},
+};
+use tokio::sync::watch;
+
+#[derive(Clone, Default)]
+struct Revisions(Arc<Mutex<HashMap<i64, Channel>>>);
+
+struct Channel {
+    sender: watch::Sender<i64>,
+    readers: usize,
+}
+
+pub struct Subscription {
+    revisions: Revisions,
+    room: i64,
+    pub revision: watch::Receiver<i64>,
+}
+
+impl Drop for Subscription {
+    fn drop(&mut self) {
+        let mut channels = self.revisions.0.lock().expect("revision channels");
+        if let Entry::Occupied(mut entry) = channels.entry(self.room) {
+            let channel = entry.get_mut();
+            channel.readers -= 1;
+            if channel.readers == 0 {
+                entry.remove();
+            }
+        }
+    }
+}
+
+impl Revisions {
+    fn subscribe(&self, room: i64) -> Subscription {
+        let mut channels = self.0.lock().expect("revision channels");
+        let channel = channels.entry(room).or_insert_with(|| Channel {
+            sender: watch::channel(0).0,
+            readers: 0,
+        });
+        channel.readers += 1;
+        Subscription {
+            revisions: self.clone(),
+            room,
+            revision: channel.sender.subscribe(),
+        }
+    }
+
+    fn publish(&self, room: i64, revision: i64) {
+        let channels = self.0.lock().expect("revision channels");
+        if let Some(channel) = channels.get(&room) {
+            channel.sender.send_if_modified(|current| {
+                if revision <= *current {
+                    return false;
+                }
+                *current = revision;
+                true
+            });
+        }
+    }
+}
 
 #[derive(Clone)]
 pub struct Repository {
     pub(crate) pool: SqlitePool,
-    changes: tokio::sync::broadcast::Sender<i64>,
+    changes: Revisions,
+    #[cfg(test)]
+    pub before_snapshot: Option<Gate>,
     #[cfg(test)]
     pub before_commit: Option<Gate>,
     #[cfg(test)]
@@ -23,7 +86,7 @@ pub struct Gate {
 }
 #[cfg(test)]
 impl Gate {
-    async fn pause(&self) {
+    pub async fn pause(&self) {
         self.reached.notify_one();
         self.resume.notified().await;
     }
@@ -64,6 +127,7 @@ pub struct Message {
 }
 pub struct Room {
     pub id: i64,
+    pub revision: i64,
     pub messages: Vec<Message>,
 }
 
@@ -89,7 +153,9 @@ impl Repository {
         sqlx::migrate!().run(&pool).await?;
         Ok(Self {
             pool,
-            changes: tokio::sync::broadcast::channel(16).0,
+            changes: Revisions::default(),
+            #[cfg(test)]
+            before_snapshot: None,
             #[cfg(test)]
             before_commit: None,
             #[cfg(test)]
@@ -110,9 +176,27 @@ impl Repository {
         member(&mut *self.pool.acquire().await?, room, human).await
     }
 
+    pub fn subscribe(&self, room: i64) -> Subscription {
+        self.changes.subscribe(room)
+    }
+
+    #[cfg(test)]
+    pub fn subscribers(&self, room: i64) -> usize {
+        self.changes
+            .0
+            .lock()
+            .unwrap()
+            .get(&room)
+            .map_or(0, |channel| channel.readers)
+    }
+
     pub async fn room(&self, id: i64, human: i64) -> Result<Room, Error> {
         let mut tx = self.pool.begin().await?;
         member(&mut tx, id, human).await?;
+        let revision = sqlx::query_scalar("SELECT revision FROM rooms WHERE id=?")
+            .bind(id)
+            .fetch_one(&mut *tx)
+            .await?;
         let messages = sqlx::query_as(
             "SELECT sequence,author,body,state FROM timeline WHERE room=? ORDER BY sequence",
         )
@@ -120,7 +204,11 @@ impl Repository {
         .fetch_all(&mut *tx)
         .await?;
         tx.commit().await?;
-        Ok(Room { id, messages })
+        Ok(Room {
+            id,
+            revision,
+            messages,
+        })
     }
 
     pub async fn send(&self, cmd: &SendMessage<'_>) -> Result<Accepted, Error> {
@@ -190,7 +278,7 @@ impl Repository {
             gate.pause().await;
         }
         tx.commit().await?;
-        let _ = self.changes.send(cmd.room);
+        self.changes.publish(cmd.room, accepted.revision);
         #[cfg(test)]
         if let Some(gate) = &self.after_commit {
             gate.pause().await;
@@ -240,4 +328,63 @@ async fn reserve(
     .execute(db)
     .await?;
     Ok(())
+}
+
+#[tokio::test]
+async fn watchers_see_only_new_commits_in_their_room() {
+    use crate::storage_tests::{KEY, database};
+    let (_file, repo) = database().await;
+    let mut fast = repo.subscribe(42);
+    let mut slow = repo.subscribe(42);
+    let other = repo.subscribe(43);
+    assert_eq!(repo.subscribers(42), 2);
+    let mut gated = repo.clone();
+    let gate = Gate::default();
+    gated.before_commit = Some(gate.clone());
+    let command = SendMessage::validate(42, 1, KEY, "first", vec![], &[]).unwrap();
+    let (result, ()) = tokio::join!(gated.send(&command), async {
+        gate.reached.notified().await;
+        assert!(!fast.revision.has_changed().unwrap());
+        assert!(!slow.revision.has_changed().unwrap());
+        assert_eq!(repo.room(42, 1).await.unwrap().revision, 0);
+        gate.resume.notify_one();
+    });
+    let first = result.unwrap();
+    assert_eq!(*fast.revision.borrow_and_update(), first.revision);
+    assert_eq!(repo.send(&command).await.unwrap(), first);
+    let conflict = SendMessage::validate(42, 1, KEY, "conflict", vec![], &[]).unwrap();
+    assert!(matches!(repo.send(&conflict).await, Err(Error::Conflict)));
+    sqlx::query(
+        "CREATE TRIGGER fail AFTER INSERT ON receipts BEGIN SELECT RAISE(ABORT,'rollback'); END",
+    )
+    .execute(&repo.pool)
+    .await
+    .unwrap();
+    let key = "b".repeat(32);
+    let second = SendMessage::validate(42, 1, &key, "second", vec![], &[]).unwrap();
+    assert!(matches!(repo.send(&second).await, Err(Error::Database(_))));
+    assert!(!fast.revision.has_changed().unwrap());
+    sqlx::query("DROP TRIGGER fail")
+        .execute(&repo.pool)
+        .await
+        .unwrap();
+    let second = repo.send(&second).await.unwrap();
+    assert_eq!(*slow.revision.borrow_and_update(), second.revision);
+    let snapshot = repo.room(42, 2).await.unwrap();
+    assert_eq!(snapshot.revision, second.revision);
+    assert_eq!(
+        snapshot
+            .messages
+            .iter()
+            .map(|message| message.sequence)
+            .collect::<Vec<_>>(),
+        [1, 2, 3]
+    );
+    repo.changes.publish(42, first.revision);
+    assert!(!slow.revision.has_changed().unwrap());
+    assert!(!other.revision.has_changed().unwrap());
+    drop(fast);
+    assert_eq!(repo.subscribers(42), 1);
+    drop(slow);
+    assert!(!repo.changes.0.lock().unwrap().contains_key(&42));
 }

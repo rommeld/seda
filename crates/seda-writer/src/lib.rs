@@ -183,6 +183,13 @@ impl Writer {
         self.handoff(Ok(response), Ok(Commit::Full(StatusCode::SEE_OTHER)))
     }
 
+    pub async fn sse(self, event: String) -> Result<(), WriteError> {
+        if let Err(error) = check_event(&event) {
+            return Err(self.reject(error));
+        }
+        self.reply(StatusCode::OK, "text/event-stream", event)
+    }
+
     fn reply(
         self,
         status: StatusCode,
@@ -291,6 +298,20 @@ impl Stream {
         self.line("data: ", data).await
     }
 
+    pub async fn encoded_event(&mut self, event: &str) -> Result<(), WriteError> {
+        check_event(event)?;
+        let mut rest = event;
+        while !rest.is_empty() {
+            let mut end = rest.len().min(MAX_FRAME);
+            while !rest.is_char_boundary(end) {
+                end -= 1;
+            }
+            self.frame(&rest[..end]).await?;
+            rest = &rest[end..];
+        }
+        Ok(())
+    }
+
     async fn line(&mut self, prefix: &str, text: &str) -> Result<(), WriteError> {
         if text.len() > MAX_FRAME - prefix.len() - 2 {
             return Err(WriteError::TooLarge);
@@ -298,23 +319,22 @@ impl Stream {
         if text.contains(['\r', '\n']) {
             return Err(WriteError::InvalidLine);
         }
-        let size = prefix.len() + text.len() + 2;
+        self.frame(&format!("{prefix}{text}\n\n")).await
+    }
+
+    async fn frame(&mut self, frame: &str) -> Result<(), WriteError> {
         let slot = self.tx.reserve().await.map_err(|_| WriteError::Closed)?;
         let permit = self
             .bytes
             .clone()
-            .acquire_many_owned(size as u32)
+            .acquire_many_owned(frame.len() as u32)
             .await
             .map_err(|_| WriteError::Closed)?;
         if self.tx.is_closed() {
             return Err(WriteError::Closed);
         }
         let charge = self.limits.charge(permit);
-        let mut frame = String::with_capacity(size);
-        frame.push_str(prefix);
-        frame.push_str(text);
-        frame.push_str("\n\n");
-        slot.send(Frame::Data(frame, charge));
+        slot.send(Frame::Data(frame.to_owned(), charge));
         Ok(())
     }
 
@@ -327,6 +347,19 @@ impl Stream {
         let _ = self.finish.send(());
         Ok(())
     }
+}
+
+fn check_event(event: &str) -> Result<(), WriteError> {
+    if event.len() > MAX_REPLY {
+        return Err(WriteError::TooLarge);
+    }
+    let Some(body) = event.strip_suffix("\n\n") else {
+        return Err(WriteError::InvalidLine);
+    };
+    if body.is_empty() || body.contains('\r') || body.split('\n').any(str::is_empty) {
+        return Err(WriteError::InvalidLine);
+    }
+    Ok(())
 }
 
 #[derive(Debug)]

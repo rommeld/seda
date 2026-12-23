@@ -27,8 +27,17 @@ pub fn login() -> Html {
 }
 
 fn layout(title: &str, content: Html) -> Html {
+    document(title, None, content)
+}
+
+fn document(title: &str, client: Option<&crate::live::Client>, content: Html) -> Html {
     Html::from_maud(html! { (DOCTYPE) html lang="en" {
-        head { meta charset="utf-8"; title { (title) } }
+        head { meta charset="utf-8"; title { (title) }
+            @if let Some(client) = client {
+                script type="importmap" { (Html::trusted_markup(client.import_map.clone())) }
+                script type="module" src=(&client.url) {}
+            }
+        }
         body { main { (content) } }
     } })
 }
@@ -49,22 +58,30 @@ pub fn room(
     draft: &Draft,
     error: Option<&str>,
     request_id: Option<&str>,
+    client: &crate::live::Client,
 ) -> Html {
     let title = format!("Room {}", room.id);
-    layout(
+    let live = crate::live::LIVE
+        .href(&crate::live::LiveParams { room: room.id })
+        .expect("room live route");
+    document(
         &title,
+        Some(client),
         Html::from_maud(html! {
-            h1 { (&title) }
-            (timeline(room))
-            (composer(action, draft, error))
-            @if let Some(id) = request_id { small id="request-id" { (id) } }
+            section id=(format!("room-{}", room.id)) data-init="@chatLive()" data-live-url=(live) {
+                h1 { (&title) }
+                div { span id="connection" role="status" {} button id="reconnect" type="button" hidden { "Reconnect" } }
+                (timeline(room))
+                (composer(action, draft, error))
+                @if let Some(id) = request_id { small id="request-id" { (id) } }
+            }
         }),
     )
 }
 
-fn timeline(room: &Room) -> Html {
+pub fn timeline(room: &Room) -> Html {
     Html::from_maud(html! {
-        ol aria-label="Messages" { @for message in &room.messages {
+        ol id="timeline" aria-label="Messages" style="max-height: 24rem; overflow: auto" { @for message in &room.messages {
             li id=(format!("message-{}-{}", room.id, message.sequence)) {
                 (message_content(&message.author, &message.body))
                 span { (&message.state) }
@@ -77,10 +94,10 @@ fn message_content(author: &str, body: &str) -> Html {
     Html::from_maud(html! { strong { (author) } p style="white-space: pre-wrap" { (body) } })
 }
 
-fn composer(action: &Action, draft: &Draft, error: Option<&str>) -> Html {
+pub fn composer(action: &Action, draft: &Draft, error: Option<&str>) -> Html {
     let described_by = error.map(|_| "message-error");
     Html::from_maud(html! {
-        form aria-label="Message composer" method=(action.method.as_str()) action=(&action.url) {
+        form id="composer" aria-label="Message composer" method=(action.method.as_str()) action=(&action.url) data-on:submit__prevent="@chatSend()" {
             label for="message" { "Message" }
             textarea id="message" name="message" aria-invalid=[error.map(|_| "true")] aria-describedby=[described_by] {
                 ("\n") (&draft.message)
@@ -88,6 +105,7 @@ fn composer(action: &Action, draft: &Draft, error: Option<&str>) -> Html {
             @if let Some(error) = error { p id="message-error" { (error) } }
             input type="hidden" name="submission_key" value=(&draft.submission_key);
             input type="hidden" name="csrf" value=(&draft.csrf);
+            p role="status" data-send-status {}
             button type="submit" { "Send" }
         }
     })

@@ -47,6 +47,28 @@ Run `cargo test -p seda-chat --locked` separately. The Rust tests use real HTTP
 for concurrent submissions and a lost redirect across a restart. They don't
 require Python.
 
+## Live updates
+
+With JavaScript on, open room 42 in separate Alice and Bob profiles. Wait for
+**Current** in both profiles. Send a message as Alice. Both timelines update
+without reloading. Only Alice's composer clears. If Bob goes offline and the
+automatic retries end, restore the network and select **Reconnect**.
+
+The room loads the vendored [Datastar v1.0.5 module](https://github.com/starfederation/datastar/blob/v1.0.5/bundles/datastar.js)
+from a fingerprinted local URL. The Rust SDK encodes the timeline and composer
+patches. The live GET sends snapshots, not private composer fields.
+
+To inspect the stream, run these commands from a temporary directory outside
+the checkout while the development server is running:
+
+```sh
+	umask 077
+	curl -sS -X POST -c alice.cookies http://127.0.0.1:8080/login/1 -o /dev/null
+	curl -N -b alice.cookies http://127.0.0.1:8080/rooms/42/live
+	# After stopping curl:
+	rm alice.cookies
+```
+
 ## R02 middleware order
 
 The [R02 follow-up review](https://github.com/rommeld/seda/pull/2#issuecomment-7968060032)

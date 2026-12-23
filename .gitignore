@@ -32,6 +32,8 @@
 !examples/
 !examples/chat/
 !examples/chat/src/**.rs
+!examples/chat/assets/
+!examples/chat/assets/*
 !examples/chat/migrations/
 !examples/chat/migrations/*.sql
 !examples/chat/Cargo.toml

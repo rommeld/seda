@@ -1,0 +1,136 @@
+import sqlite3
+from contextlib import closing
+from urllib.parse import parse_qs, urlsplit
+
+import pytest
+from playwright.sync_api import expect
+
+from test_chat import login
+
+pytestmark = pytest.mark.live_chat
+
+
+def open_room(page, name):
+    login(page, name)
+    page.get_by_role("link", name="Room 42").click()
+    expect(page.locator("#connection")).to_have_text("Current")
+
+
+def test_live_delivery_preserves_the_other_composer(new_context):
+    alice = new_context().new_page()
+    bob = new_context().new_page()
+    requests = [[], []]
+    modules = []
+    alice.on("response", lambda res: modules.append(res) if res.url.endswith("datastar-1.0.5.js") else None)
+    for page, seen, user in zip((alice, bob), requests, ("Alice", "Bob")):
+        page.on("request", lambda req, seen=seen: seen.append(req.url) if urlsplit(req.url).path.endswith("/live") else None)
+        open_room(page, user)
+
+    assert len(modules) == 1 and modules[0].ok
+    assert "/assets/" in modules[0].url
+    message = "line 1\n<button>send</button>"
+    bob.get_by_role("textbox").fill("Bob's draft")
+    key = '[name="submission_key"]'
+    bob_key = bob.locator(key).input_value()
+    alice_key = alice.locator(key).input_value()
+    for index in range(10):
+        alice.get_by_role("textbox").fill(f"{message}\n{index}\n" + "more\n" * 10)
+        alice.get_by_role("button", name="Send").click()
+        expect(alice.get_by_role("textbox")).to_have_value("")
+        expect(bob.locator("#timeline li")).to_have_count(index + 2)
+        if index == 5:
+            bob.locator("#timeline").evaluate("node => { node.scrollTop = 100 }")
+
+    for page in (alice, bob):
+        expect(page).to_have_url("/rooms/42")
+        assert page.locator("#timeline li").evaluate_all("nodes => nodes.map(n => n.id)") == [
+            f"message-42-{i}" for i in range(1, 12)
+        ]
+        assert page.locator("#message-42-2 p").text_content().startswith(message)
+        expect(page.locator("#timeline button")).to_have_count(0)
+    expect(bob.get_by_role("textbox")).to_have_value("Bob's draft")
+    expect(bob.get_by_role("textbox")).to_be_focused()
+    expect(bob.locator(key)).to_have_value(bob_key)
+    expect(alice.locator(key)).not_to_have_value(alice_key)
+    assert bob.locator("#timeline").evaluate("node => node.scrollTop") == 100
+    for seen in requests:
+        assert len(seen) == 1
+        assert parse_qs(urlsplit(seen[0]).query) == {"datastar": ["{}"]}
+    with bob.expect_event("requestfailed", lambda req: urlsplit(req.url).path.endswith("/live")):
+        bob.locator("#room-42").evaluate("node => node.remove()")
+
+
+def test_retry_retains_draft_after_lost_ack(new_context):
+    posts = []
+
+    def intercept(session, event):
+        req = event["request"]
+        if req["url"].endswith("/messages") and req["method"] == "POST":
+            if "responseStatusCode" in event:
+                assert event["responseStatusCode"] == 200
+                session.send("Fetch.failRequest", {"requestId": event["requestId"], "errorReason": "Failed"})
+                return True
+            posts.append(req["postData"])
+            if len(posts) == 1:
+                session.send("Fetch.continueRequest", {"requestId": event["requestId"], "interceptResponse": True})
+                return True
+        return False
+
+    alice = new_context(intercept=intercept).new_page()
+    bob = new_context().new_page()
+    open_room(alice, "Alice")
+    open_room(bob, "Bob")
+    key = alice.locator('[name="submission_key"]')
+    original = key.input_value()
+    alice.get_by_role("textbox").fill("keep this")
+    alice.get_by_role("button", name="Send").click()
+    expect(bob.get_by_text("keep this", exact=True)).to_have_count(1)
+    expect(alice.locator("[data-send-status]")).to_contain_text("Retry the same message")
+    expect(alice.get_by_role("textbox")).to_have_value("keep this")
+    expect(key).to_have_value(original)
+    assert len(posts) == 1
+    alice.get_by_role("button", name="Send").click()
+    expect(key).not_to_have_value(original)
+    assert len(posts) == 2 and posts[0] == posts[1]
+    for page in (alice, bob):
+        expect(page.get_by_text("keep this", exact=True)).to_have_count(1)
+
+
+def test_manual_reconnect_and_terminal_access_loss(new_context, tmp_path):
+    alice = new_context().new_page()
+    context = new_context()
+    bob = context.new_page()
+    seen = []
+    bob.on("request", lambda req: seen.append(req.url) if urlsplit(req.url).path.endswith("/live") else None)
+    open_room(alice, "Alice")
+    open_room(bob, "Bob")
+    context.set_offline(True)
+    expect(bob.locator("#reconnect")).to_be_visible(timeout=5000)
+    for text in ("offline one", "offline two"):
+        alice.get_by_role("textbox").fill(text)
+        alice.get_by_role("button", name="Send").click()
+        expect(alice.get_by_text(text)).to_be_visible()
+        expect(bob.get_by_text(text)).to_have_count(0)
+    context.set_offline(False)
+    bob.locator("#reconnect").click()
+    expect(bob.locator("#connection")).to_have_text("Current")
+    for text in ("offline one", "offline two"):
+        expect(bob.get_by_text(text)).to_have_count(1)
+
+    context.set_offline(True)
+    expect(bob.locator("#reconnect")).to_be_visible(timeout=5000)
+    with closing(sqlite3.connect(tmp_path / "chat.sqlite")) as db, db:
+        db.execute("DELETE FROM members WHERE room=42 AND human=2")
+    context.set_offline(False)
+    bob.clock.install()
+    previous = len(seen)
+    with bob.expect_response(lambda res: urlsplit(res.url).path.endswith("/live")) as denied:
+        bob.locator("#reconnect").click()
+    assert denied.value.status == 204
+    expect(bob.locator("#connection")).to_have_text("Access lost")
+    expect(bob.locator("#reconnect")).to_be_hidden()
+    expect(bob.locator("#timeline li")).to_have_count(0)
+    bob.clock.fast_forward(30000)
+    assert len(seen) == previous + 1
+    for url in seen:
+        assert parse_qs(urlsplit(url).query) == {"datastar": ["{}"]}
