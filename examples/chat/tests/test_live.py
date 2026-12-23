@@ -82,10 +82,12 @@ def test_retry_retains_draft_after_lost_ack(new_context):
     open_room(bob, "Bob")
     key = alice.locator('[name="submission_key"]')
     original = key.input_value()
+    alice.clock.install()
     alice.get_by_role("textbox").fill("keep this")
     alice.get_by_role("button", name="Send").click()
     expect(bob.get_by_text("keep this", exact=True)).to_have_count(1)
     expect(alice.locator("[data-send-status]")).to_contain_text("Retry the same message")
+    alice.clock.run_for(31000)
     expect(alice.get_by_role("textbox")).to_have_value("keep this")
     expect(key).to_have_value(original)
     assert len(posts) == 1
@@ -124,13 +126,26 @@ def test_manual_reconnect_and_terminal_access_loss(new_context, tmp_path):
     context.set_offline(False)
     bob.clock.install()
     previous = len(seen)
+    bob.evaluate("""() => {
+        window.patchesSinceDenial = [];
+        document.addEventListener('datastar-fetch', ({ detail }) => {
+            if (detail.type === 'datastar-patch-elements') {
+                window.patchesSinceDenial.push(detail.argsRaw.elements);
+            }
+        });
+    }""")
     with bob.expect_response(lambda res: urlsplit(res.url).path.endswith("/live")) as denied:
         bob.locator("#reconnect").click()
     assert denied.value.status == 204
     expect(bob.locator("#connection")).to_have_text("Access lost")
     expect(bob.locator("#reconnect")).to_be_hidden()
-    expect(bob.locator("#timeline li")).to_have_count(0)
+    text = "sent after Bob lost access"
+    alice.get_by_role("textbox").fill(text)
+    alice.get_by_role("button", name="Send").click()
+    expect(alice.locator("#timeline").get_by_text(text, exact=True)).to_have_count(1)
     bob.clock.fast_forward(30000)
+    assert bob.evaluate("window.patchesSinceDenial") == []
+    expect(bob.locator("#timeline li")).to_have_count(0)
     assert len(seen) == previous + 1
     for url in seen:
         assert parse_qs(urlsplit(url).query) == {"datastar": ["{}"]}
