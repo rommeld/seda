@@ -1,0 +1,22 @@
+name: Chat browser tests
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  chromium:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - run: uv run --directory examples/chat --locked playwright install --with-deps chromium
+      - run: uv run --directory examples/chat --locked pytest
+      - run: uv run --directory examples/chat --locked pytest --reverse
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: chat-browser-failure
+          path: examples/chat/test-results/

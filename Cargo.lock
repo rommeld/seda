@@ -887,7 +887,9 @@ name = "seda-chat"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "futures-util",
  "http 1.6.0",
+ "http-body-util",
  "http-bytes",
  "hyper",
  "maud",

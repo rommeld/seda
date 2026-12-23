@@ -8,6 +8,10 @@
 !/.githooks/
 !/.githooks/pre-commit
 
+!/.github/
+!/.github/workflows/
+!/.github/workflows/chat-browser.yml
+
 !/benchmarks/
 !/benchmarks/src/
 !/benchmarks/src/bin/

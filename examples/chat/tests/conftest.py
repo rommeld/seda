@@ -1,14 +1,14 @@
 import json
 import os
 import subprocess
-import time
 from pathlib import Path
+from select import select
 
 import pytest
 
 
 @pytest.fixture(scope="session")
-def base_url(tmp_path_factory):
+def chat_binary():
     root = Path(__file__).resolve().parents[3]
     build = subprocess.run(
         [
@@ -17,6 +17,8 @@ def base_url(tmp_path_factory):
             "--locked",
             "-p",
             "seda-chat",
+            "--features",
+            "browser-tests",
             "--message-format=json-render-diagnostics",
         ],
         cwd=root,
@@ -24,30 +26,34 @@ def base_url(tmp_path_factory):
         text=True,
         check=True,
     )
-    executable = next(
+    return next(
         artifact["executable"]
         for line in build.stdout.splitlines()
         if (artifact := json.loads(line)).get("reason") == "compiler-artifact"
         and artifact["target"]["name"] == "seda-chat"
         and artifact.get("executable")
     )
-    log_path = tmp_path_factory.mktemp("chat") / "server.log"
+
+
+@pytest.fixture
+def chat_url(chat_binary, output_path):
+    log_path = Path(output_path) / "server.log"
+    log_path.parent.mkdir(parents=True, exist_ok=True)
     with log_path.open("w") as log, subprocess.Popen(
-        [executable],
-        cwd=root,
+        [chat_binary],
         env={**os.environ, "SEDA_CHAT_PORT": "0"},
-        stdout=log,
-        stderr=subprocess.STDOUT,
+        stdout=subprocess.PIPE,
+        stderr=log,
+        text=True,
     ) as server:
         try:
-            deadline = time.monotonic() + 10
-            while server.poll() is None and time.monotonic() < deadline:
-                for line in log_path.read_text().splitlines():
-                    if line.startswith("Chat rooms: ") and line.endswith("/rooms"):
-                        yield line.removeprefix("Chat rooms: ").removesuffix("/rooms")
-                        return
-                time.sleep(0.05)
-            pytest.fail(f"Chat server failed to start:\n{log_path.read_text()}")
+            if not select([server.stdout], [], [], 10)[0]:
+                pytest.fail(f"Chat startup timed out: {log_path}")
+            line = server.stdout.readline().strip()
+            print(line, file=log, flush=True)
+            if not (line.startswith("Chat rooms: ") and line.endswith("/rooms")):
+                pytest.fail(f"Chat server failed to start:\n{log_path.read_text()}")
+            yield line.removeprefix("Chat rooms: ").removesuffix("/rooms")
         finally:
             if server.poll() is None:
                 server.terminate()
@@ -58,8 +64,33 @@ def base_url(tmp_path_factory):
                     server.wait()
 
 
-@pytest.fixture(scope="session")
-def browser_type_launch_args(browser_type_launch_args, browser_name):
-    if browser_name == "chromium" and (chromium := os.environ.get("CHROMIUM")):
-        return {**browser_type_launch_args, "executable_path": chromium}
-    return browser_type_launch_args
+@pytest.fixture
+def browser_context_args(chat_url):
+    return {
+        "base_url": chat_url,
+        "java_script_enabled": False,
+        "service_workers": "block",
+        "locale": "en-US",
+        "timezone_id": "UTC",
+    }
+
+
+@pytest.fixture
+def context(context, chat_url):
+    def local_only(route):
+        if route.request.url.startswith(chat_url + "/"):
+            route.continue_()
+        else:
+            route.abort()
+
+    context.route("**/*", local_only)
+    return context
+
+
+def pytest_addoption(parser):
+    parser.addoption("--reverse", action="store_true", help="Reverse chat test order")
+
+
+def pytest_collection_modifyitems(config, items):
+    if config.getoption("--reverse"):
+        items.reverse()
