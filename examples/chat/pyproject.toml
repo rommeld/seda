@@ -9,3 +9,4 @@ dev = ["playwright", "pytest", "pytest-playwright"]
 [tool.pytest.ini_options]
 addopts = "-x --browser chromium --tracing retain-on-failure"
 testpaths = ["tests"]
+markers = ["live_chat: enable JavaScript for the Datastar checks"]

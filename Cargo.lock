@@ -261,6 +261,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "datastar"
+version = "0.4.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c4878c47442f15ba303632f9a241606e67f4deec016c69c8539e271d8eee3c12"
+
+[[package]]
 name = "derive_more"
 version = "2.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1378,6 +1384,7 @@ name = "seda-chat"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "datastar",
  "futures-util",
  "getrandom",
  "http 1.6.0",

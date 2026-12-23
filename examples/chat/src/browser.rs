@@ -8,7 +8,7 @@ use seda::{AppBuilder, route};
 use tokio::sync::Notify;
 
 route!(ENTRY, GET, "/entry", {});
-route!(LIVE, GET, "/rooms/42/live", {});
+route!(STREAM_FIXTURE, GET, "/stream-fixture", {});
 route!(RELEASE, POST, "/release", {});
 
 pub fn routes(builder: &mut AppBuilder) {
@@ -26,7 +26,7 @@ pub fn routes(builder: &mut AppBuilder) {
         release.notify_one();
         async { Response::new(Empty::<Bytes>::new()) }
     });
-    builder.route(&LIVE, move |_, _| {
+    builder.route(&STREAM_FIXTURE, move |_, _| {
         let gate = gate.clone();
         async move {
             let first = stream::once(async {

@@ -4,7 +4,7 @@ use http::{Request, StatusCode};
 use repository::{Error, Repository};
 use seda::{App, AppBuilder, Prefix, WriteError, Writer, input, route};
 use session::Sessions;
-use std::{net::Ipv4Addr, path::PathBuf};
+use std::{net::Ipv4Addr, path::PathBuf, sync::Arc};
 use tokio::net::TcpListener;
 use tower_layer::Layer as _;
 use views::Draft;
@@ -12,6 +12,7 @@ use views::Draft;
 #[cfg(feature = "browser-tests")]
 mod browser;
 mod command;
+mod live;
 mod repository;
 mod request_id;
 mod session;
@@ -107,18 +108,25 @@ fn development(builder: &mut AppBuilder, sessions: Sessions) {
 struct Rooms {
     repository: Repository,
     sessions: Sessions,
+    client: Arc<live::Client>,
 }
 
 fn chat(repository: Repository) -> Result<App> {
+    build_chat(repository, seda::LiveLimits::default())
+}
+
+fn build_chat(repository: Repository, limits: seda::LiveLimits) -> Result<App> {
+    let mut builder = AppBuilder::new();
     let rooms = Rooms {
         repository,
         sessions: Sessions::default(),
+        client: Arc::new(live::assets(&mut builder)?),
     };
-    let mut builder = AppBuilder::new();
     #[cfg(any(debug_assertions, test))]
     development(&mut builder, rooms.sessions.clone());
     #[cfg(feature = "browser-tests")]
     browser::routes(&mut builder);
+    live::register(&mut builder, rooms.clone(), limits);
     builder.scope(Prefix::new("/rooms")?, |req, next| async move {
         let id = req.extensions().get::<request_id::Id>().cloned();
         let mut response = next.run(req).await;
@@ -156,7 +164,14 @@ fn chat(repository: Repository) -> Result<App> {
                 ..Default::default()
             };
             writer
-                .html(views::room(&timeline, &action, &draft, None, None))
+                .html(views::room(
+                    &timeline,
+                    &action,
+                    &draft,
+                    None,
+                    None,
+                    &rooms.client,
+                ))
                 .await
         }
     });
@@ -181,6 +196,10 @@ impl Rooms {
         writer: Writer,
     ) -> Result<(), WriteError> {
         let session = self.sessions.require(req.headers())?;
+        let datastar = req
+            .headers()
+            .get("datastar-request")
+            .is_some_and(|v| v == "true");
         let room = params.room;
         self.repository.authorize(room, session.human).await?;
         let id = req
@@ -191,6 +210,7 @@ impl Rooms {
         if draft.csrf != session.csrf {
             return Err(WriteError::Public(StatusCode::FORBIDDEN));
         }
+        let action = SEND.action(&params).map_err(internal)?;
         let cmd = match SendMessage::validate(
             room,
             session.human,
@@ -205,14 +225,18 @@ impl Rooms {
                 return Err(WriteError::Public(StatusCode::PAYLOAD_TOO_LARGE));
             }
             Err(Invalid::Draft(error)) => {
+                if datastar {
+                    return live::composer(writer, views::composer(&action, &draft, Some(error)))
+                        .await;
+                }
                 let timeline = self.repository.room(room, session.human).await?;
-                let action = SEND.action(&params).map_err(internal)?;
                 let html = views::room(
                     &timeline,
                     &action,
                     &draft,
                     Some(error),
                     id.as_ref().and_then(|id| id.to_str().ok()),
+                    &self.client,
                 );
                 return writer
                     .html_status(StatusCode::UNPROCESSABLE_ENTITY, html)
@@ -225,6 +249,14 @@ impl Rooms {
             .parse()
             .map_err(internal)?;
         self.repository.send(&cmd).await?;
+        if datastar {
+            let draft = Draft {
+                submission_key: session::token(),
+                csrf: session.csrf,
+                ..Default::default()
+            };
+            return live::composer(writer, views::composer(&action, &draft, None)).await;
+        }
         writer.see_other(location).await
     }
 }
