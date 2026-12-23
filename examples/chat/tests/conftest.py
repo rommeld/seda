@@ -77,13 +77,21 @@ def browser_context_args(chat_url):
 
 @pytest.fixture
 def context(context, chat_url):
-    def local_only(route):
-        if route.request.url.startswith(chat_url + "/"):
-            route.continue_()
-        else:
-            route.abort()
+    def restrict(page):
+        session = context.new_cdp_session(page)
 
-    context.route("**/*", local_only)
+        def check(event):
+            params = {"requestId": event["requestId"]}
+            if event["request"]["url"].startswith(chat_url + "/"):
+                session.send("Fetch.continueRequest", params)
+            else:
+                session.send("Fetch.failRequest", {**params, "errorReason": "BlockedByClient"})
+
+        # Unlike Playwright routes, Chromium pauses each redirect hop.
+        session.on("Fetch.requestPaused", check)
+        session.send("Fetch.enable")
+
+    context.on("page", restrict)
     return context
 
 

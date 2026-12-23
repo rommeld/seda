@@ -103,7 +103,7 @@ def open_live_timeline(page: Page):
 
 def test_incremental_timeline(page: Page):
     items = open_live_timeline(page)
-    assert page.request.post("/release").status == 200
+    assert page.request.post("/release", max_redirects=0).status == 200
     page.wait_for_load_state("load")
     expect(items).to_have_text(["First message", "Last message"])
 
