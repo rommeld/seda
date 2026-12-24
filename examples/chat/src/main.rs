@@ -42,7 +42,7 @@ async fn main() -> Result<()> {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await?;
     let address = listener.local_addr()?;
     let limits = seda::LiveLimits::default();
-    let telemetry = telemetry::start(limits.clone())?;
+    let telemetry = telemetry::start(limits.clone(), repository.changes.clone())?;
     let app = build_chat(repository, limits)?;
     #[cfg(debug_assertions)]
     eprintln!("Local login: http://{address}/login");

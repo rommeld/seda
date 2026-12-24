@@ -20,6 +20,7 @@ impl Gauge {
 
 #[derive(Debug)]
 struct Pool {
+    slow_sends: AtomicUsize,
     bodies: Arc<Semaphore>,
     producers: Arc<Semaphore>,
     peak_producers: AtomicUsize,
@@ -32,6 +33,7 @@ pub struct LiveLimits(Arc<Pool>);
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub struct LiveStats {
+    pub slow_sends: usize,
     pub active_streams: usize,
     pub active_producers: usize,
     pub available_bodies: usize,
@@ -48,6 +50,7 @@ const PRODUCERS: usize = 64;
 impl Default for LiveLimits {
     fn default() -> Self {
         Self(Arc::new(Pool {
+            slow_sends: AtomicUsize::new(0),
             bodies: Arc::new(Semaphore::new(64)),
             producers: Arc::new(Semaphore::new(PRODUCERS)),
             peak_producers: AtomicUsize::new(0),
@@ -58,11 +61,21 @@ impl Default for LiveLimits {
 }
 
 impl LiveLimits {
+    pub const PATCH_BYTES: usize = 512 * 1024;
+    pub const SEND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
+    pub(super) fn slow_send(&self, _: tokio::time::error::Elapsed) -> super::WriteError {
+        self.0.slow_sends.fetch_add(1, Relaxed);
+        tracing::info!(target:"seda.metrics",metric="seda.writer.slow_sends",count=1_u64);
+        super::WriteError::SlowSend
+    }
+
     pub fn stats(&self) -> LiveStats {
         let pool = &self.0;
         let available_bodies = pool.bodies.available_permits();
         let available_producers = pool.producers.available_permits();
         LiveStats {
+            slow_sends: pool.slow_sends.load(Relaxed),
             active_streams: 64 - available_bodies,
             active_producers: PRODUCERS - available_producers,
             available_bodies,

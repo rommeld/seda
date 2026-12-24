@@ -12,4 +12,4 @@ tracing.workspace = true
 http = "1"
 maud.workspace = true
 thiserror.workspace = true
-tokio = { version = "1", features = ["sync"] }
+tokio = { version = "1", features = ["sync", "time"] }

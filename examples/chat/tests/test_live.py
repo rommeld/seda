@@ -115,6 +115,43 @@ def test_retry_retains_draft_after_lost_ack(new_context):
         expect(page.get_by_text("keep this", exact=True)).to_have_count(1)
 
 
+@pytest.mark.parametrize("chat_url", ["miss-first-two"], indirect=True)
+def test_reconciliation_without_reopening_stream(new_context, chat_url):
+    alice = new_context().new_page()
+    context = new_context()
+    bob = context.new_page()
+    live = []
+    bob.on("request", lambda req: live.append(req) if urlsplit(req.url).path.endswith("/live") else None)
+    open_room(alice, "Alice")
+    open_room(bob, "Bob")
+    draft = bob.get_by_role("textbox")
+    draft.fill("still editing")
+    key = bob.locator('[name="submission_key"]')
+    original = key.input_value()
+
+    def send(text):
+        alice.get_by_role("textbox").fill(text)
+        alice.get_by_role("button", name="Send").click()
+        expect(alice.get_by_role("textbox")).to_have_value("")
+
+    send("missing one")
+    send("missing two")
+    expect(bob.locator("#timeline li")).to_have_count(3, timeout=20000)
+    fresh = context.new_page()
+    fresh.goto(chat_url + "/rooms/42", wait_until="domcontentloaded")
+    rows = "nodes => nodes.map(n => [n.id, n.textContent])"
+    actual = bob.locator("#timeline li").evaluate_all(rows)
+    assert actual == fresh.locator("#timeline li").evaluate_all(rows)
+    assert len({row[0] for row in actual}) == 3
+    fresh.close()
+    expect(draft).to_have_value("still editing")
+    expect(draft).to_be_focused()
+    expect(key).to_have_value(original)
+    send("normal again")
+    expect(bob.locator("#timeline").get_by_text("normal again")).to_be_visible()
+    assert len(live) == 1 and live[0].method == "GET"
+
+
 def test_manual_reconnect_and_terminal_access_loss(new_context, tmp_path):
     alice = new_context().new_page()
     context = new_context()

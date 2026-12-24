@@ -95,7 +95,10 @@ pub struct Providers {
     pub instruments: Arc<Instruments>,
 }
 impl Providers {
-    pub fn new(limits: seda::LiveLimits) -> anyhow::Result<Self> {
+    pub fn new(
+        limits: seda::LiveLimits,
+        changes: seda::relay::Relay<super::Notice>,
+    ) -> anyhow::Result<Self> {
         let rate = std::env::var("SEDA_SAMPLE")
             .unwrap_or_else(|_| "1".into())
             .parse::<f64>()?;
@@ -137,6 +140,20 @@ impl Providers {
             .with_periodic_exporter(CountedExporter(exporter))
             .build();
         let meter = metrics.meter("seda-chat");
+        meter
+            .u64_observable_gauge("seda.relay.inboxes")
+            .with_callback(move |obs| {
+                let s = changes.stats();
+                for (kind, value) in [
+                    ("topics", s.topics),
+                    ("subscriptions", s.subscriptions),
+                    ("items", s.items),
+                    ("bytes", s.bytes),
+                ] {
+                    obs.observe(value as u64, &[KeyValue::new("kind", kind)]);
+                }
+            })
+            .build();
         meter
             .u64_observable_gauge("seda.writer.pool")
             .with_callback(move |obs| {

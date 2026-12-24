@@ -2,7 +2,6 @@ use std::{sync::Arc, time::Duration};
 
 use datastar::prelude::{ElementPatchMode, PatchElements, PatchSignals};
 use http::{HeaderValue, Request, Response, StatusCode, header};
-use hyper::body::Incoming;
 use seda::{AppBuilder, Html, LiveLimits, WriteError, Writer, assets::Assets, route};
 
 use crate::telemetry::Timer;
@@ -76,13 +75,15 @@ pub async fn composer(writer: Writer, html: Html) -> Result<(), WriteError> {
 
 const IDLE: Duration = Duration::from_secs(15);
 
-async fn subscribe(
+pub(super) async fn subscribe<B>(
     rooms: Rooms,
-    req: Request<Incoming>,
+    req: Request<B>,
     room: i64,
     writer: Writer,
 ) -> Result<(), WriteError> {
-    let authorized = || rooms.sessions.require(req.headers()).ok();
+    let (parts, _) = req.into_parts();
+    let headers = parts.headers;
+    let authorized = || rooms.sessions.require(&headers).ok();
     let Some(session) = authorized() else {
         return writer.text(StatusCode::NO_CONTENT, String::new()).await;
     };
@@ -97,17 +98,14 @@ async fn subscribe(
     if let Some(gate) = &rooms.repository.before_snapshot {
         gate.pause().await;
     }
+    let _ = changes.try_recv();
+    let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + IDLE, IDLE);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut revision = None;
-    let mut idle = false;
+    let mut kind = "initial";
+    let mut notice: Option<Arc<crate::telemetry::Notice>> = None;
     loop {
-        let notice = changes.revision.borrow_and_update().clone();
-        let kind = if revision.is_none() {
-            "initial"
-        } else if idle {
-            "idle"
-        } else {
-            "notification"
-        };
+        let idle = kind == "idle";
         let update = tracing::info_span!("chat.update", kind, outcome = tracing::field::Empty);
         let finish=async {
         let snapshot = if authorized().is_some() {
@@ -120,7 +118,7 @@ async fn subscribe(
                 let source=notice.as_ref().filter(|n|kind=="notification" && n.revision==snapshot.revision);
                 if let Some(n)=source { n.link(&update); }
                 let outcome=match kind {
-                    "initial"=>"initial", "idle"=>"recovered", _ if source.is_none()=>"superseded", _=>"matched"
+                    "initial"=>"initial", "idle"|"gap"=>"recovered", _ if source.is_none()=>"superseded", _=>"matched"
                 };
                 update.record("outcome",outcome);
                 if let Some(last)=revision && snapshot.revision>last+1 {
@@ -163,9 +161,12 @@ async fn subscribe(
         if finish {
             return stream.finish().await;
         }
-        idle = tokio::select! {
-            result = changes.revision.changed() => { result.map_err(|_| WriteError::Closed)?; false },
-            () = tokio::time::sleep(IDLE) => true,
+        (kind, notice) = tokio::select! {
+            result = changes.recv() => match result {
+                Ok(item)=>("notification",Some(item.value)),
+                Err(_)=>("gap",None),
+            },
+            _ = tick.tick() => ("idle",None),
         };
     }
 }
