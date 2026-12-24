@@ -13,6 +13,7 @@ use std::{
     future::poll_fn,
     sync::{Arc, Mutex},
     task::{Context, Poll, ready},
+    time::Instant,
 };
 
 use http::{HeaderValue, Response, StatusCode, header::CONTENT_TYPE};
@@ -212,16 +213,20 @@ impl Writer {
         };
         let (tx, rx) = mpsc::channel(QUEUE_FRAMES);
         let (finish, finished) = oneshot::channel();
+        let started = Instant::now();
         self.commit(
             StatusCode::OK,
             "text/event-stream",
             Body::Events(Events(Some(Queue {
+                started,
+                outcome: "disconnect",
                 rx,
                 body: Some(body),
             }))),
             Commit::Live(finished),
         )?;
         Ok(Stream {
+            first: Some(started),
             tx,
             finish,
             bytes: Arc::new(Semaphore::new(QUEUE_BYTES)),
@@ -283,13 +288,39 @@ enum Frame {
 
 /// Each queue holds at most four frames and 16 KiB, including SSE framing.
 pub struct Stream {
+    first: Option<Instant>,
     tx: mpsc::Sender<Frame>,
     finish: oneshot::Sender<()>,
     bytes: Arc<Semaphore>,
     limits: LiveLimits,
 }
 
+struct Attempt(bool);
+impl Drop for Attempt {
+    fn drop(&mut self) {
+        if !self.0 {
+            tracing::info!(target:"seda.metrics",metric="seda.writer.failed_sends",count=1_u64);
+        }
+    }
+}
+
+struct Wait(&'static str, Instant);
+impl Drop for Wait {
+    fn drop(&mut self) {
+        tracing::info!(target:"seda.metrics",metric="seda.writer.wait.duration",kind=self.0,value=self.1.elapsed().as_secs_f64());
+    }
+}
+
 impl Stream {
+    fn queued(&mut self, attempt: &mut Attempt, kind: &'static str) {
+        attempt.0 = true;
+        tracing::info!(target:"seda.metrics",metric="seda.writer.events",kind,count=1_u64);
+        if kind == "data"
+            && let Some(start) = self.first.take()
+        {
+            tracing::info!(target:"seda.metrics",metric="seda.writer.first.duration",value=start.elapsed().as_secs_f64());
+        }
+    }
     pub async fn comment(&mut self, text: &str) -> Result<(), WriteError> {
         self.line(": ", text).await
     }
@@ -299,6 +330,7 @@ impl Stream {
     }
 
     pub async fn encoded_event(&mut self, event: &str) -> Result<(), WriteError> {
+        let mut attempt = Attempt(false);
         check_event(event)?;
         let mut rest = event;
         while !rest.is_empty() {
@@ -309,27 +341,56 @@ impl Stream {
             self.frame(&rest[..end]).await?;
             rest = &rest[end..];
         }
+        let kind = if event.starts_with(':')
+            && event
+                .lines()
+                .filter(|s| !s.is_empty())
+                .all(|s| s.starts_with(':'))
+        {
+            "heartbeat"
+        } else {
+            "data"
+        };
+        self.queued(&mut attempt, kind);
         Ok(())
     }
 
     async fn line(&mut self, prefix: &str, text: &str) -> Result<(), WriteError> {
+        let mut attempt = Attempt(false);
         if text.len() > MAX_FRAME - prefix.len() - 2 {
             return Err(WriteError::TooLarge);
         }
         if text.contains(['\r', '\n']) {
             return Err(WriteError::InvalidLine);
         }
-        self.frame(&format!("{prefix}{text}\n\n")).await
+        self.frame(&format!("{prefix}{text}\n\n")).await?;
+        self.queued(
+            &mut attempt,
+            if prefix == ": " { "heartbeat" } else { "data" },
+        );
+        Ok(())
     }
 
     async fn frame(&mut self, frame: &str) -> Result<(), WriteError> {
-        let slot = self.tx.reserve().await.map_err(|_| WriteError::Closed)?;
-        let permit = self
-            .bytes
-            .clone()
-            .acquire_many_owned(frame.len() as u32)
-            .await
-            .map_err(|_| WriteError::Closed)?;
+        let slot = match self.tx.try_reserve() {
+            Ok(slot) => slot,
+            Err(_) => {
+                let _wait = Wait("frame", Instant::now());
+                self.tx.reserve().await.map_err(|_| WriteError::Closed)?
+            }
+        };
+        let n = frame.len() as u32;
+        let permit = match self.bytes.clone().try_acquire_many_owned(n) {
+            Ok(permit) => permit,
+            Err(_) => {
+                let _wait = Wait("bytes", Instant::now());
+                self.bytes
+                    .clone()
+                    .acquire_many_owned(n)
+                    .await
+                    .map_err(|_| WriteError::Closed)?
+            }
+        };
         if self.tx.is_closed() {
             return Err(WriteError::Closed);
         }
@@ -367,8 +428,16 @@ pub struct Events(Option<Queue>);
 
 #[derive(Debug)]
 struct Queue {
+    started: Instant,
+    outcome: &'static str,
     rx: mpsc::Receiver<Frame>,
     body: Option<OwnedSemaphorePermit>,
+}
+
+impl Drop for Queue {
+    fn drop(&mut self) {
+        tracing::info!(target:"seda.metrics",metric="seda.writer.stream.duration",kind=self.outcome,value=self.started.elapsed().as_secs_f64());
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -409,7 +478,9 @@ impl Events {
         if let Some(Frame::Data(bytes, _charge)) = frame {
             return Ok(Some(bytes));
         }
-        self.0 = None;
+        if let Some(mut queue) = self.0.take() {
+            queue.outcome = if frame.is_some() { "finished" } else { "error" };
+        }
         frame.map(|_| None).ok_or(IncompleteStream)
     }
 }

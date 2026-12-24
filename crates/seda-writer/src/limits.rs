@@ -32,6 +32,8 @@ pub struct LiveLimits(Arc<Pool>);
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub struct LiveStats {
+    pub active_streams: usize,
+    pub active_producers: usize,
     pub available_bodies: usize,
     pub available_producers: usize,
     pub peak_producers: usize,
@@ -58,9 +60,13 @@ impl Default for LiveLimits {
 impl LiveLimits {
     pub fn stats(&self) -> LiveStats {
         let pool = &self.0;
+        let available_bodies = pool.bodies.available_permits();
+        let available_producers = pool.producers.available_permits();
         LiveStats {
-            available_bodies: pool.bodies.available_permits(),
-            available_producers: pool.producers.available_permits(),
+            active_streams: 64 - available_bodies,
+            active_producers: PRODUCERS - available_producers,
+            available_bodies,
+            available_producers,
             peak_producers: pool.peak_producers.load(Relaxed),
             frames: pool.frames.current.load(Relaxed),
             peak_frames: pool.frames.peak.load(Relaxed),
@@ -70,7 +76,13 @@ impl LiveLimits {
     }
 
     pub fn producer(&self) -> Option<OwnedSemaphorePermit> {
-        let permit = self.0.producers.clone().try_acquire_owned().ok()?;
+        let permit = self
+            .0
+            .producers
+            .clone()
+            .try_acquire_owned()
+            .inspect_err(|_| rejected("producer"))
+            .ok()?;
         self.0
             .peak_producers
             .fetch_max(PRODUCERS - self.0.producers.available_permits(), Relaxed);
@@ -78,7 +90,12 @@ impl LiveLimits {
     }
 
     pub(super) fn body(&self) -> Option<OwnedSemaphorePermit> {
-        self.0.bodies.clone().try_acquire_owned().ok()
+        self.0
+            .bodies
+            .clone()
+            .try_acquire_owned()
+            .inspect_err(|_| rejected("body"))
+            .ok()
     }
 
     pub(super) fn charge(&self, permit: OwnedSemaphorePermit) -> Charge {
@@ -95,6 +112,10 @@ impl LiveLimits {
 pub(super) struct Charge {
     pool: Arc<Pool>,
     permit: OwnedSemaphorePermit,
+}
+
+fn rejected(kind: &'static str) {
+    tracing::info!(target:"seda.metrics", metric="seda.writer.rejections", kind, count=1_u64);
 }
 
 impl Drop for Charge {

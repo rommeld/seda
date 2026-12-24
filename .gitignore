@@ -17,6 +17,10 @@
 !/benchmarks/src/bin/
 !/benchmarks/src/**/*.rs
 !/benchmarks/baseline.md
+!/benchmarks/live*
+!/docs/
+!/docs/decisions/
+!/docs/decisions/telemetry.md
 
 !/crates/
 !/crates/*/
@@ -32,6 +36,8 @@
 !examples/
 !examples/chat/
 !examples/chat/src/**.rs
+!examples/chat/src/telemetry/
+!examples/chat/src/telemetry/*.rs
 !examples/chat/assets/
 !examples/chat/assets/*
 !examples/chat/migrations/

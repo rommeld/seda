@@ -56,8 +56,30 @@ fn media(headers: &HeaderMap, expected: &str) -> Result<mime::Mime, InputError> 
     Ok(media)
 }
 
+/// Observe only consumed frames. Use for custom readers instead of the built-in decoders.
+pub fn observed<B: Body<Data = Bytes>>(body: B) -> impl Body<Data = Bytes, Error = B::Error> {
+    struct ReadBytes(u64, tracing::Span);
+    impl ReadBytes {
+        fn add(&mut self, n: usize) {
+            self.0 += n as u64;
+        }
+    }
+    impl Drop for ReadBytes {
+        fn drop(&mut self) {
+            tracing::info!(target:"seda.metrics",parent:&self.1,metric="http.server.request.body.size",value=self.0 as f64);
+        }
+    }
+    let mut bytes = ReadBytes(0, tracing::Span::current());
+    body.map_frame(move |frame| {
+        if let Some(data) = frame.data_ref() {
+            ReadBytes::add(&mut bytes, data.len());
+        }
+        frame
+    })
+}
+
 async fn collect<B: Body<Data = Bytes>>(body: B, limit: usize) -> Result<Vec<u8>, InputError> {
-    let mut body = std::pin::pin!(body);
+    let mut body = std::pin::pin!(observed(body));
     let mut bytes = Vec::new();
     while let Some(frame) = body.frame().await {
         if let Ok(data) = frame.map_err(|_| InputError::Invalid)?.into_data() {

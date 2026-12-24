@@ -10,6 +10,7 @@ use std::{
 
 use http::{HeaderValue, Request, Response};
 use tower_service::Service;
+use tracing::Instrument;
 
 #[derive(Clone)]
 pub struct Id(pub HeaderValue);
@@ -50,14 +51,19 @@ where
     }
 
     fn call(&mut self, mut request: Request<B>) -> Self::Future {
-        let id = HeaderValue::from(self.sequence.fetch_add(1, Ordering::Relaxed));
+        let request_id = self.sequence.fetch_add(1, Ordering::Relaxed);
+        let span = tracing::info_span!("chat.request", request_id);
+        let id = HeaderValue::from(request_id);
         request.headers_mut().insert("x-request-id", id.clone());
         request.extensions_mut().insert(Id(id.clone()));
-        let response = self.inner.call(request);
-        Box::pin(async move {
-            let mut response = response.await?;
-            response.headers_mut().insert("x-request-id", id);
-            Ok(response)
-        })
+        let response = span.in_scope(|| self.inner.call(request));
+        Box::pin(
+            async move {
+                let mut response = response.await?;
+                response.headers_mut().insert("x-request-id", id);
+                Ok(response)
+            }
+            .instrument(span),
+        )
     }
 }

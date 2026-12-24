@@ -18,7 +18,7 @@ use crate::supervisor::{SERVER, Supervisor};
 ///
 /// Response bodies can stream data using Hyper's [`Body`] trait.
 /// When `stop` resolves, cancels and joins active connections and Writer handlers.
-/// Accept failures are returned; connection failures are reported to stderr.
+/// Accept failures are returned; connection failures are reported through tracing.
 pub async fn serve<S, B>(
     listener: TcpListener,
     service: S,
@@ -44,11 +44,11 @@ where
             () = &mut stop => break Ok(()),
             Some(result) = connections.join_next(), if !connections.is_empty() => {
                 if let Err(error) = result {
-                    eprintln!("HTTP connection task failed: {error}");
+                    tracing::warn!(panic=error.is_panic(), "connection task failed");
                 }
             }
             accepted = listener.accept() => {
-                let (socket, peer) = match accepted {
+                let (socket, _) = match accepted {
                     Ok(connection) => connection,
                     Err(error) => break Err(error),
                 };
@@ -60,7 +60,7 @@ where
                         .serve_connection(TokioIo::new(socket), service)
                         .await;
                     if let Err(error) = result {
-                        eprintln!("HTTP connection from {peer} failed: {error}");
+                        tracing::warn!(parse=error.is_parse(), timeout=error.is_timeout(), "connection failed");
                     }
                 }));
             }
