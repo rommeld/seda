@@ -7,6 +7,7 @@ wildcards = "deny"
 allow-wildcard-paths = true
 skip = [
     { name = "io-lifetimes", version = "2.0.4", reason = "cap-primitives uses io-lifetimes 3 directly and io-lifetimes 2 through fs-set-times" },
+    { name = "windows-link", version = "=0.2.1", reason = "parking_lot_core and windows-sys use windows-link 0.2 while Tokio 1.55 uses 0.101" },
 ]
 
 [sources]
