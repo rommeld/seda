@@ -5,6 +5,7 @@ pub mod assets;
 pub mod downloads;
 mod http;
 pub mod input;
+pub mod relay;
 mod route;
 mod supervisor;
 

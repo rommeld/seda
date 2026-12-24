@@ -426,6 +426,7 @@ impl Drop for Report {
             HandlerExit::Panicked => "panic",
             HandlerExit::TimedOut => "timeout",
             HandlerExit::Failed(WriteError::Busy) => "busy",
+            HandlerExit::Failed(WriteError::SlowSend) => "slow_send",
             HandlerExit::Failed(_) => "failure",
         };
         let committed = self.status.is_some();

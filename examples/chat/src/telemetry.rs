@@ -152,6 +152,7 @@ impl<S: Subscriber> Layer<S> for Metrics {
 }
 
 pub struct Telemetry {
+    changes: seda::relay::Relay<Notice>,
     metrics: Metrics,
     limits: seda::LiveLimits,
     output: NonBlocking,
@@ -160,7 +161,10 @@ pub struct Telemetry {
     providers: Option<export::Providers>,
 }
 
-pub fn start(limits: seda::LiveLimits) -> anyhow::Result<Option<Telemetry>> {
+pub fn start(
+    limits: seda::LiveLimits,
+    changes: seda::relay::Relay<Notice>,
+) -> anyhow::Result<Option<Telemetry>> {
     let mode = std::env::var("SEDA_TELEMETRY").unwrap_or_else(|_| "disabled".into());
     if mode == "disabled" {
         return Ok(None);
@@ -184,7 +188,7 @@ pub fn start(limits: seda::LiveLimits) -> anyhow::Result<Option<Telemetry>> {
         }));
     #[cfg(feature = "otlp")]
     let providers = if mode == "otlp" {
-        Some(export::Providers::new(limits.clone())?)
+        Some(export::Providers::new(limits.clone(), changes.clone())?)
     } else {
         None
     };
@@ -208,6 +212,7 @@ pub fn start(limits: seda::LiveLimits) -> anyhow::Result<Option<Telemetry>> {
         .with(export::Loss);
     registry.try_init()?;
     Ok(Some(Telemetry {
+        changes,
         metrics,
         limits,
         output,
@@ -225,7 +230,10 @@ fn allowed(m: &tracing::Metadata<'_>) -> bool {
 impl Telemetry {
     pub fn shutdown(mut self) {
         let s = self.limits.stats();
+        let relay = self.changes.stats();
         let summary = serde_json::json!({
+            "relay": {"topics":relay.topics,"subscriptions":relay.subscriptions,"items":relay.items,"bytes":relay.bytes,"overflows":relay.overflows,"dropped":relay.dropped,"coalesced":relay.coalesced},
+            "slow_sends": s.slow_sends,
             "diagnostics_dropped": self.output.error_counter().dropped_lines(),
             "metrics": *self.metrics.totals.lock().expect("metrics"),
             "pool": {"streams":s.active_streams,"producers":s.active_producers,"frames":s.frames,"bytes":s.bytes,"peak_bytes":s.peak_bytes}

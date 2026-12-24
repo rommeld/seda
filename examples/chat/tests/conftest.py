@@ -36,12 +36,16 @@ def chat_binary():
 
 
 @pytest.fixture
-def chat_url(chat_binary, output_path, tmp_path):
+def chat_url(chat_binary, output_path, tmp_path, request):
     log_path = Path(output_path) / "server.log"
     log_path.parent.mkdir(parents=True, exist_ok=True)
+    env = {**os.environ, "SEDA_CHAT_PORT": "0", "SEDA_CHAT_DB": str(tmp_path / "chat.sqlite")}
+    env.pop("SEDA_TEST_MISS_FIRST_TWO", None)
+    if getattr(request, "param", None) == "miss-first-two":
+        env["SEDA_TEST_MISS_FIRST_TWO"] = "1"
     with log_path.open("w") as log, subprocess.Popen(
         [chat_binary],
-        env={**os.environ, "SEDA_CHAT_PORT": "0", "SEDA_CHAT_DB": str(tmp_path / "chat.sqlite")},
+        env=env,
         stdout=subprocess.PIPE,
         stderr=log,
         text=True,

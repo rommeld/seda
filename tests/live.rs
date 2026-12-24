@@ -92,6 +92,69 @@ async fn comment_arrives_before_the_next_event_on_the_same_connection() {
     .unwrap();
 }
 
+#[tokio::test(start_paused = true)]
+async fn one_deadline_per_patch_or_comment() {
+    let limits = LiveLimits::default();
+    let mut builder = AppBuilder::new();
+    let (exit, mut exits) = mpsc::unbounded_channel();
+    builder.on_handler_exit(move |e| exit.send(e).unwrap());
+    builder.writer_live(
+        &LIVE,
+        limits.clone(),
+        |_, params, writer| async move {
+            let mut stream = writer.start_sse().await?;
+            let patch = format!("data: {}\n\n", "x".repeat(LiveLimits::PATCH_BYTES - 8));
+            assert_eq!(
+                stream.encoded_event(&format!("x{patch}")).await,
+                Err(WriteError::TooLarge)
+            );
+            let result = if params.id == 0 {
+                for _ in 0..4 {
+                    stream.comment("idle").await?;
+                }
+                stream.comment("blocked").await
+            } else {
+                stream.encoded_event(&patch).await
+            };
+            if result.is_err() {
+                assert_eq!(stream.event("late").await, Err(WriteError::Closed));
+            }
+            result?;
+            stream.finish().await
+        },
+        metadata,
+    );
+    let app = builder.build().unwrap();
+    let idle = app.dispatch(request(0)).await;
+    let mut blocked = app.dispatch(request(1)).await.into_body();
+    let healthy = app
+        .dispatch(request(2))
+        .await
+        .into_body()
+        .collect()
+        .await
+        .unwrap()
+        .to_bytes();
+    assert_eq!(healthy.len(), LiveLimits::PATCH_BYTES);
+    assert_eq!(exits.recv().await, Some(HandlerExit::Completed));
+    tokio::time::advance(LiveLimits::SEND_TIMEOUT / 2).await;
+    blocked.frame().await.unwrap().unwrap();
+    tokio::task::yield_now().await;
+    assert_eq!(limits.stats().frames, 6);
+    assert_eq!(limits.stats().slow_sends, 0);
+    tokio::time::advance(LiveLimits::SEND_TIMEOUT / 2).await;
+    for _ in 0..2 {
+        assert_eq!(
+            exits.recv().await,
+            Some(HandlerExit::Failed(WriteError::SlowSend))
+        );
+    }
+    assert_eq!(limits.stats().slow_sends, 2);
+    assert!(limits.stats().peak_bytes <= 3 * 16384);
+    drop((idle, blocked));
+    restored(&limits);
+}
+
 #[tokio::test]
 async fn frame_and_byte_backpressure_resume_on_poll_and_cancel_on_drop() {
     timeout(LIMIT, async {

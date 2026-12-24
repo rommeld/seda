@@ -31,6 +31,8 @@ const QUEUE_BYTES: usize = 16 * 1024;
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq, Clone, Copy)]
 pub enum WriteError {
+    #[error("live send deadline expired")]
+    SlowSend,
     #[error("response path closed")]
     Closed,
     #[error("reply or event exceeds the size limit")]
@@ -227,7 +229,7 @@ impl Writer {
         )?;
         Ok(Stream {
             first: Some(started),
-            tx,
+            tx: Some(tx),
             finish,
             bytes: Arc::new(Semaphore::new(QUEUE_BYTES)),
             limits,
@@ -289,7 +291,7 @@ enum Frame {
 /// Each queue holds at most four frames and 16 KiB, including SSE framing.
 pub struct Stream {
     first: Option<Instant>,
-    tx: mpsc::Sender<Frame>,
+    tx: Option<mpsc::Sender<Frame>>,
     finish: oneshot::Sender<()>,
     bytes: Arc<Semaphore>,
     limits: LiveLimits,
@@ -331,16 +333,11 @@ impl Stream {
 
     pub async fn encoded_event(&mut self, event: &str) -> Result<(), WriteError> {
         let mut attempt = Attempt(false);
-        check_event(event)?;
-        let mut rest = event;
-        while !rest.is_empty() {
-            let mut end = rest.len().min(MAX_FRAME);
-            while !rest.is_char_boundary(end) {
-                end -= 1;
-            }
-            self.frame(&rest[..end]).await?;
-            rest = &rest[end..];
+        if event.len() > LiveLimits::PATCH_BYTES {
+            return Err(WriteError::TooLarge);
         }
+        check_event(event)?;
+        self.send(event).await?;
         let kind = if event.starts_with(':')
             && event
                 .lines()
@@ -363,7 +360,7 @@ impl Stream {
         if text.contains(['\r', '\n']) {
             return Err(WriteError::InvalidLine);
         }
-        self.frame(&format!("{prefix}{text}\n\n")).await?;
+        self.send(&format!("{prefix}{text}\n\n")).await?;
         self.queued(
             &mut attempt,
             if prefix == ": " { "heartbeat" } else { "data" },
@@ -371,12 +368,28 @@ impl Stream {
         Ok(())
     }
 
-    async fn frame(&mut self, frame: &str) -> Result<(), WriteError> {
-        let slot = match self.tx.try_reserve() {
+    async fn send(&mut self, mut rest: &str) -> Result<(), WriteError> {
+        let tx = self.tx.take().ok_or(WriteError::Closed)?;
+        tokio::time::timeout(LiveLimits::SEND_TIMEOUT, async {
+            while !rest.is_empty() {
+                let end = rest.floor_char_boundary(MAX_FRAME);
+                self.frame(&tx, &rest[..end]).await?;
+                rest = &rest[end..];
+            }
+            Ok::<_, WriteError>(())
+        })
+        .await
+        .map_err(|e| self.limits.slow_send(e))??;
+        self.tx = Some(tx);
+        Ok(())
+    }
+
+    async fn frame(&self, tx: &mpsc::Sender<Frame>, frame: &str) -> Result<(), WriteError> {
+        let slot = match tx.try_reserve() {
             Ok(slot) => slot,
             Err(_) => {
                 let _wait = Wait("frame", Instant::now());
-                self.tx.reserve().await.map_err(|_| WriteError::Closed)?
+                tx.reserve().await.map_err(|_| WriteError::Closed)?
             }
         };
         let n = frame.len() as u32;
@@ -391,7 +404,7 @@ impl Stream {
                     .map_err(|_| WriteError::Closed)?
             }
         };
-        if self.tx.is_closed() {
+        if tx.is_closed() {
             return Err(WriteError::Closed);
         }
         let charge = self.limits.charge(permit);
@@ -401,9 +414,10 @@ impl Stream {
 
     /// Only this marker ends the body successfully. Dropping the sender is an error.
     pub async fn finish(self) -> Result<(), WriteError> {
-        self.tx
-            .send(Frame::Finish)
+        let tx = self.tx.ok_or(WriteError::Closed)?;
+        tokio::time::timeout(LiveLimits::SEND_TIMEOUT, tx.send(Frame::Finish))
             .await
+            .map_err(|e| self.limits.slow_send(e))?
             .map_err(|_| WriteError::Closed)?;
         let _ = self.finish.send(());
         Ok(())

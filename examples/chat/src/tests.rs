@@ -178,7 +178,11 @@ struct EventStream {
 
 impl EventStream {
     async fn open(server: &Server, cookie: &str) -> Self {
-        let mut socket = BufReader::new(server.request(LIVE, cookie, None).await);
+        Self::from_socket(server.request(LIVE, cookie, None).await).await
+    }
+
+    async fn from_socket(stream: TcpStream) -> Self {
+        let mut socket = BufReader::new(stream);
         let mut headers = Vec::new();
         while !headers.ends_with(b"\r\n\r\n") {
             assert_ne!(
@@ -205,10 +209,16 @@ impl EventStream {
     }
 
     async fn read_event(&mut self) -> Option<String> {
+        let mut scanned = 0;
         loop {
-            if let Some(end) = self.pending.windows(2).position(|bytes| bytes == b"\n\n") {
+            if let Some(end) = self.pending[scanned..]
+                .windows(2)
+                .position(|bytes| bytes == b"\n\n")
+            {
+                let end = scanned + end;
                 return Some(String::from_utf8(self.pending.drain(..end + 2).collect()).unwrap());
             }
+            scanned = self.pending.len().saturating_sub(1);
             let mut size = String::new();
             self.socket.read_line(&mut size).await.unwrap();
             let size = usize::from_str_radix(size.trim(), 16).unwrap();
@@ -222,6 +232,246 @@ impl EventStream {
             self.pending.extend(&chunk[..size]);
         }
     }
+}
+
+#[tokio::test]
+async fn unpolled_body_does_not_hold_a_transaction_or_block_a_healthy_viewer() {
+    use crate::{Rooms, live, session::Sessions};
+    use http_body_util::BodyExt;
+    use std::sync::Arc;
+    timeout(LIMIT, async {
+        let (_file, repo) = database().await;
+        let limits = seda::LiveLimits::default();
+        let sessions = Sessions::default();
+        let login = sessions.login(&http::HeaderMap::new(), 1);
+        let cookie = login.split(';').next().unwrap();
+        let rooms = Rooms {
+            repository: repo.clone(),
+            sessions,
+            client: Arc::new(live::Client {
+                import_map: String::new(),
+                url: String::new(),
+            }),
+        };
+        let mut builder = seda::AppBuilder::<()>::new();
+        builder.writer_live(
+            &live::LIVE,
+            limits.clone(),
+            move |req, p, writer| live::subscribe(rooms.clone(), req, p.room, writer),
+            |_| Response::new(()),
+        );
+        let app = builder.build().unwrap();
+        let open = || {
+            app.dispatch(
+                Request::get(LIVE)
+                    .header("cookie", cookie)
+                    .body(())
+                    .unwrap(),
+            )
+        };
+        let stalled = open().await;
+        let mut healthy = open().await.into_body();
+        let mut read = async || {
+            let mut bytes = Vec::new();
+            while !bytes.ends_with(b"\n\n") {
+                bytes.extend_from_slice(
+                    &healthy.frame().await.unwrap().unwrap().into_data().unwrap(),
+                );
+            }
+            String::from_utf8(bytes).unwrap()
+        };
+        assert!(read().await.contains("Welcome"));
+        assert!(read().await.contains("chatCurrent"));
+        for i in 1..=8 {
+            let key = format!("{i:032x}");
+            let text = format!("marker-{i}:{}", "x".repeat(4000));
+            let cmd = crate::SendMessage::validate(42, 1, &key, &text, vec![], &[]).unwrap();
+            repo.send(&cmd).await.unwrap();
+            let event = read().await;
+            assert_eq!(event.matches(&text).count(), 1);
+            assert!(limits.stats().peak_bytes <= 32768);
+        }
+        assert!(repo.changes.stats().coalesced > 0);
+        assert_eq!(repo.changes.stats().items, 1);
+        tokio::time::pause();
+        tokio::time::advance(seda::LiveLimits::SEND_TIMEOUT).await;
+        tokio::time::resume();
+        while repo.subscribers(42) != 1 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(limits.stats().slow_sends, 1);
+        assert_eq!(limits.stats().active_streams, 2);
+        assert_eq!(limits.stats().active_producers, 1);
+        drop((stalled, healthy));
+        while repo.subscribers(42) != 0 {
+            tokio::task::yield_now().await;
+        }
+        let stats = limits.stats();
+        assert_eq!(
+            (
+                stats.bytes,
+                stats.frames,
+                stats.active_streams,
+                stats.active_producers
+            ),
+            (0, 0, 0, 0)
+        );
+        let relay = repo.changes.stats();
+        assert_eq!(
+            (relay.items, relay.bytes, relay.topics, relay.subscriptions),
+            (0, 0, 0, 0)
+        );
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn timeline_keeps_the_latest_hundred_and_trims_expensive_rows() {
+    let (_file, repo) = database().await;
+    sqlx::query("WITH RECURSIVE seq(i) AS (SELECT 2 UNION ALL SELECT i+1 FROM seq WHERE i<102) INSERT INTO messages(room,sequence,human,body,state) SELECT 42,i,1,'short','Complete' FROM seq").execute(&repo.pool).await.unwrap();
+    let room = repo.room(42, 1).await.unwrap();
+    assert_eq!(room.messages.len(), 100);
+    assert_eq!(room.messages[0].sequence, 3);
+    assert_eq!(
+        crate::views::timeline(&room)
+            .as_str()
+            .matches("<li ")
+            .count(),
+        100
+    );
+    sqlx::query("WITH RECURSIVE seq(i) AS (SELECT 103 UNION ALL SELECT i+1 FROM seq WHERE i<122) INSERT INTO messages(room,sequence,human,body,state) SELECT 42,i,1,?,'Complete' FROM seq")
+        .bind(format!("x{}", "\n".repeat(4095)))
+        .execute(&repo.pool)
+        .await
+        .unwrap();
+    let server = Server::start(repo.clone()).await;
+    let alice = server.login(1).await;
+    let mut live = EventStream::open(&server, &alice).await;
+    let event = live.next().await.unwrap();
+    assert!(event.len() <= seda::LiveLimits::PATCH_BYTES);
+    assert!(event.contains("message-42-122"));
+    assert!(!event.contains("message-42-103\""));
+    assert_eq!(
+        event.matches("<li ").count(),
+        server.room(&alice).await.body.matches("<li ").count()
+    );
+    server.close().await;
+}
+
+#[tokio::test]
+async fn missed_publication_and_overflow_recover_without_a_second_write() {
+    for missed in [true, false] {
+        let (_file, mut repo) = database().await;
+        let gate = Gate::default();
+        if missed {
+            repo.after_commit = Some(gate.clone());
+        } else {
+            repo.inbox.bytes = 1;
+        }
+        let server = Server::start(repo.clone()).await;
+        let alice = server.login(1).await;
+        let bob = server.login(2).await;
+        let mut live = EventStream::open(&server, &bob).await;
+        live.next().await.unwrap();
+        assert!(live.next().await.unwrap().contains("chatCurrent"));
+        let form = server.room(&alice).await.form("repaired");
+        let submitted = server.request(SEND, &alice, Some((FORM, &form))).await;
+        if missed {
+            timeout(LIMIT, gate.reached.notified()).await.unwrap();
+            assert_eq!(repo.room(42, 2).await.unwrap().revision, 1);
+            gate.resume.notify_one();
+        }
+        read(submitted).await.redirect();
+        if missed {
+            tokio::time::pause();
+            tokio::time::advance(Duration::from_secs(15)).await;
+            tokio::time::resume();
+        }
+        let patch = live.next().await.unwrap();
+        assert!(patch.contains("Welcome to room 42!"));
+        assert_eq!(patch.matches("repaired").count(), 1);
+        assert_eq!(repo.changes.stats().overflows, usize::from(!missed));
+        server.close().await;
+        assert_eq!(repo.changes.stats().subscriptions, 0);
+    }
+}
+
+#[tokio::test]
+async fn a_stalled_socket_expires_without_stalling_another_viewer() {
+    timeout(Duration::from_secs(30), async {
+        let (_file, repo) = database().await;
+        let limits = seda::LiveLimits::default();
+        let server = Server::with_limits(repo.clone(), limits.clone()).await;
+        let alice = server.login(1).await;
+        let bob = server.login(2).await;
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.set_recv_buffer_size(8192).unwrap();
+        let mut stalled = socket.connect(server.addr).await.unwrap();
+        stalled
+            .write_all(
+                format!(
+                    "GET {LIVE} HTTP/1.1\r\nHost: {}\r\nCookie: {bob}\r\n\r\n",
+                    server.addr
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        let mut stalled = EventStream::from_socket(stalled).await;
+        let mut healthy = EventStream::open(&server, &alice).await;
+        for viewer in [&mut stalled, &mut healthy] {
+            assert!(viewer.next().await.unwrap().contains("Welcome"));
+            assert!(viewer.next().await.unwrap().contains("chatCurrent"));
+        }
+        for i in 1..=64 {
+            let key = format!("{i:032x}");
+            let text = format!("update-{i}:{}", "x".repeat(4000));
+            let cmd = crate::SendMessage::validate(42, 1, &key, &text, vec![], &[]).unwrap();
+            repo.send(&cmd).await.unwrap();
+            let event = healthy.next().await.unwrap();
+            assert!(event.contains(&text));
+            if limits.stats().bytes == 16384 && repo.changes.stats().coalesced >= 2 {
+                break;
+            }
+        }
+        timeout(LIMIT, async {
+            while limits.stats().slow_sends == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("stalled socket never hit the Writer deadline");
+        assert_eq!(limits.stats().slow_sends, 1);
+        assert_eq!(repo.subscribers(42), 1);
+        assert_eq!(limits.stats().active_producers, 1);
+        assert!(limits.stats().peak_bytes <= 2 * 16384);
+        let form = server.room(&alice).await.form("still-delivering");
+        server.submit(&alice, &form).await.redirect();
+        let latest = healthy.next().await.unwrap();
+        assert!(latest.contains("still-delivering"));
+        drop(stalled);
+        let mut recovered = EventStream::open(&server, &bob).await;
+        assert_eq!(recovered.next().await.unwrap(), latest);
+        let room = repo.room(42, 2).await.unwrap();
+        assert!(latest.contains(crate::views::timeline(&room).as_str()));
+        drop((recovered, healthy));
+        while repo.subscribers(42) != 0
+            || limits.stats().active_streams != 0
+            || limits.stats().active_producers != 0
+        {
+            tokio::task::yield_now().await;
+        }
+        let stats = repo.changes.stats();
+        assert_eq!(
+            (stats.topics, stats.subscriptions, stats.items, stats.bytes),
+            (0, 0, 0, 0)
+        );
+        assert_eq!((limits.stats().frames, limits.stats().bytes), (0, 0));
+        server.close().await;
+    })
+    .await
+    .unwrap();
 }
 
 #[tokio::test]
