@@ -7,7 +7,8 @@ use opentelemetry::{
 use opentelemetry_otlp::{MetricExporter, SpanExporter, WithExportConfig};
 use opentelemetry_sdk::{
     Resource,
-    metrics::SdkMeterProvider,
+    error::OTelSdkResult,
+    metrics::{SdkMeterProvider, Temporality, data::ResourceMetrics, exporter::PushMetricExporter},
     trace::{BatchConfigBuilder, BatchSpanProcessor, Sampler, SdkTracerProvider},
 };
 use std::{
@@ -18,6 +19,28 @@ use std::{
     },
     time::Duration,
 };
+
+struct CountedExporter(MetricExporter);
+
+impl PushMetricExporter for CountedExporter {
+    async fn export(&self, metrics: &ResourceMetrics) -> OTelSdkResult {
+        self.0.export(metrics).await.inspect_err(|_| {
+            METRIC_FAILURES.fetch_add(1, Ordering::Relaxed);
+        })
+    }
+
+    fn force_flush(&self) -> OTelSdkResult {
+        self.0.force_flush()
+    }
+
+    fn shutdown_with_timeout(&self, timeout: Duration) -> OTelSdkResult {
+        self.0.shutdown_with_timeout(timeout)
+    }
+
+    fn temporality(&self) -> Temporality {
+        self.0.temporality()
+    }
+}
 
 enum Instrument {
     Sum(Counter<u64>),
@@ -111,7 +134,7 @@ impl Providers {
             .map_err(|_| anyhow::anyhow!("metric exporter configuration"))?;
         let metrics = SdkMeterProvider::builder()
             .with_resource(resource)
-            .with_periodic_exporter(exporter)
+            .with_periodic_exporter(CountedExporter(exporter))
             .build();
         let meter = metrics.meter("seda-chat");
         meter
@@ -145,7 +168,7 @@ impl Providers {
     pub fn tracer(&self) -> opentelemetry_sdk::trace::SdkTracer {
         self.trace.tracer("seda-chat")
     }
-    pub fn shutdown(self) {
+    pub fn shutdown(self) -> serde_json::Value {
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let a = self.trace.shutdown();
@@ -153,23 +176,31 @@ impl Providers {
             let _ = tx.send(a.is_ok() && b.is_ok());
         });
         let flushed = rx.recv_timeout(Duration::from_secs(2)).unwrap_or(false);
-        eprintln!(
-            "{}",
-            serde_json::json!({"shutdown_ok":flushed,"export_loss_signals":LOSS.load(Ordering::Relaxed)})
-        );
+        let metrics = METRIC_FAILURES.load(Ordering::Relaxed);
+        let traces = TRACE_FAILURES.load(Ordering::Relaxed);
+        let drops = QUEUE_SIGNALS.load(Ordering::Relaxed);
+        serde_json::json!({
+            "shutdown_ok": flushed,
+            "metric_export_failures": metrics,
+            "trace_export_failures": traces,
+            "span_queue_drop_signals": drops,
+            "export_loss_signals": metrics + traces + drops,
+        })
     }
 }
-static LOSS: AtomicU64 = AtomicU64::new(0);
+static METRIC_FAILURES: AtomicU64 = AtomicU64::new(0);
+static TRACE_FAILURES: AtomicU64 = AtomicU64::new(0);
+static QUEUE_SIGNALS: AtomicU64 = AtomicU64::new(0);
 pub struct Loss;
 impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Loss {
     fn on_event(&self, event: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
-        if matches!(
-            event.metadata().name(),
-            "BatchSpanProcessor.ExportError"
-                | "BatchSpanProcessor.SpanDroppingStarted"
-                | "BatchSpanProcessor.SpansDropped"
-        ) {
-            LOSS.fetch_add(1, Ordering::Relaxed);
-        }
+        let counter = match event.metadata().name() {
+            "BatchSpanProcessor.ExportError" => &TRACE_FAILURES,
+            "BatchSpanProcessor.SpanDroppingStarted" | "BatchSpanProcessor.SpansDropped" => {
+                &QUEUE_SIGNALS
+            }
+            _ => return,
+        };
+        counter.fetch_add(1, Ordering::Relaxed);
     }
 }

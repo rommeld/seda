@@ -52,7 +52,9 @@ async fn main() -> Result<()> {
         interrupt = tokio::signal::ctrl_c().await;
     })
     .await;
-    telemetry.shutdown();
+    if let Some(telemetry) = telemetry {
+        telemetry.shutdown();
+    }
     result?;
     interrupt.context("failed to wait for Ctrl+C")
 }

@@ -1,5 +1,6 @@
 use std::{
     collections::BTreeMap,
+    io::Write,
     sync::{Arc, Mutex},
     time::Instant,
 };
@@ -7,6 +8,7 @@ use tracing::{
     Event, Subscriber,
     field::{Field, Visit},
 };
+use tracing_appender::non_blocking::{NonBlocking, NonBlockingBuilder, WorkerGuard};
 use tracing_subscriber::{Layer, filter::filter_fn, prelude::*};
 #[cfg(feature = "otlp")]
 mod export;
@@ -149,19 +151,19 @@ impl<S: Subscriber> Layer<S> for Metrics {
     }
 }
 
-pub struct Telemetry(
-    Option<(Metrics, seda::LiveLimits)>,
-    #[cfg(feature = "otlp")] Option<export::Providers>,
-);
+pub struct Telemetry {
+    metrics: Metrics,
+    limits: seda::LiveLimits,
+    output: NonBlocking,
+    _guard: WorkerGuard,
+    #[cfg(feature = "otlp")]
+    providers: Option<export::Providers>,
+}
 
-pub fn start(limits: seda::LiveLimits) -> anyhow::Result<Telemetry> {
+pub fn start(limits: seda::LiveLimits) -> anyhow::Result<Option<Telemetry>> {
     let mode = std::env::var("SEDA_TELEMETRY").unwrap_or_else(|_| "disabled".into());
     if mode == "disabled" {
-        return Ok(Telemetry(
-            None,
-            #[cfg(feature = "otlp")]
-            None,
-        ));
+        return Ok(None);
     }
     anyhow::ensure!(
         mode == "local" || (mode == "otlp" && cfg!(feature = "otlp")),
@@ -170,9 +172,13 @@ pub fn start(limits: seda::LiveLimits) -> anyhow::Result<Telemetry> {
     let level = std::env::var("SEDA_LOG")
         .unwrap_or_else(|_| "warn".into())
         .parse::<tracing::level_filters::LevelFilter>()?;
+    let (output, guard) = NonBlockingBuilder::default()
+        .buffered_lines_limit(128)
+        .lossy(true)
+        .finish(std::io::stderr());
     let local = tracing_subscriber::fmt::layer()
         .json()
-        .with_writer(std::io::stderr)
+        .with_writer(output.clone())
         .with_filter(filter_fn(move |m| {
             allowed(m) && (m.is_span() || *m.level() <= level)
         }));
@@ -201,11 +207,14 @@ pub fn start(limits: seda::LiveLimits) -> anyhow::Result<Telemetry> {
         }))
         .with(export::Loss);
     registry.try_init()?;
-    Ok(Telemetry(
-        Some((metrics, limits)),
+    Ok(Some(Telemetry {
+        metrics,
+        limits,
+        output,
+        _guard: guard,
         #[cfg(feature = "otlp")]
         providers,
-    ))
+    }))
 }
 fn allowed(m: &tracing::Metadata<'_>) -> bool {
     matches!(
@@ -214,17 +223,19 @@ fn allowed(m: &tracing::Metadata<'_>) -> bool {
     )
 }
 impl Telemetry {
-    pub fn shutdown(self) {
-        if let Some((metrics, limits)) = self.0 {
-            let s = limits.stats();
-            eprintln!(
-                "{}",
-                serde_json::json!({"metrics":*metrics.totals.lock().expect("metrics"),"pool":{"streams":s.active_streams,"producers":s.active_producers,"frames":s.frames,"bytes":s.bytes,"peak_bytes":s.peak_bytes}})
-            );
-        }
+    pub fn shutdown(mut self) {
+        let s = self.limits.stats();
+        let summary = serde_json::json!({
+            "diagnostics_dropped": self.output.error_counter().dropped_lines(),
+            "metrics": *self.metrics.totals.lock().expect("metrics"),
+            "pool": {"streams":s.active_streams,"producers":s.active_producers,"frames":s.frames,"bytes":s.bytes,"peak_bytes":s.peak_bytes}
+        });
+        let _ = self.output.write_all(format!("{summary}\n").as_bytes());
         #[cfg(feature = "otlp")]
-        if let Some(p) = self.1 {
-            p.shutdown();
+        if let Some(p) = self.providers {
+            let _ = self
+                .output
+                .write_all(format!("{}\n", p.shutdown()).as_bytes());
         }
     }
 }

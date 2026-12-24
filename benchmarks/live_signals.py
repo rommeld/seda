@@ -14,6 +14,32 @@ from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import (
 from live import server, request, subscribe, event, csrf, login
 
 
+def blocked_stderr():
+    with server("local", sys.argv[1], block_logs=True) as s:
+        alice = login(s.port, 1)
+        for _ in range(1024):
+            assert request(s.port, "/rooms/42/messages", data={})[0] == 401
+        assert request(s.port, "/rooms/42", alice)[0] == 200
+    # The shutdown summary can itself be dropped while the queue drains.
+    assert 0 < s.logs.count(b'"message":"handler exit"') < 1024
+
+
+def metric_recovery():
+    with server("otlp", sys.argv[1], stall=True, sample="0", metric_interval=200) as s:
+        alice = login(s.port, 1)
+        assert request(s.port, "/rooms/42", alice)[0] == 200
+        # The periodic reader serializes exports. The second starts after the first times out.
+        deadline = time.monotonic() + 3
+        while len(s.records) < 2 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert len(s.records) >= 2
+        s.gate.set()
+    assert all(path == "/v1/metrics" for path, _ in s.records)
+    result = json.loads(s.logs.splitlines()[-1])
+    assert result["shutdown_ok"] and result["metric_export_failures"] > 0, result
+    assert result["span_queue_drop_signals"] == result["trace_export_failures"] == 0
+
+
 def exercise(mode, sample="1", stall=False):
     secrets = [
         b"secret-header",
@@ -100,7 +126,7 @@ def exercise(mode, sample="1", stall=False):
         assert not s.records
         return
     if stall:
-        assert records[-1]["export_loss_signals"] > 0, records[-1]
+        assert records[-1]["span_queue_drop_signals"] > 0, records[-1]
         return
     spans = []
     metrics = []
@@ -145,6 +171,10 @@ def exercise(mode, sample="1", stall=False):
 
 
 if __name__ == "__main__":
+    blocked_stderr()
+    print("blocked stderr passed")
+    metric_recovery()
+    print("metric recovery passed")
     for case in [
         ("disabled",),
         ("local",),

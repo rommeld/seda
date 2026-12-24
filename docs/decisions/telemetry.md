@@ -26,7 +26,9 @@ OTEL_SERVICE_NAME=seda-chat OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:4318 \
 
 The default `disabled` mode opens no telemetry connection. In local mode, sign in, open a room, and press Ctrl+C to inspect the JSON summary on stderr. `SEDA_LOG=off` silences diagnostics without changing metrics. In OTLP mode, send HTTP protobuf to a trusted local collector. Keep credentials outside the repository. Use a secure local proxy for remote collectors. Set `SEDA_SAMPLE` between 0 and 1. The default is 1. Logs stay local.
 
-SDK workers export off the current-thread runtime. The trace queue holds 256 spans in addition to in-flight work. Batches contain up to 64 spans, with a 250 ms schedule. Full queues discard telemetry. Exports have a 500 ms request timeout and no application retry loop. On Ctrl+C the binary waits at most two seconds for provider shutdown. Pending data can be lost. `export_loss_signals` counts SDK warnings and errors, not individual dropped spans. `shutdown_ok` reports provider shutdown, not collector persistence.
+A worker writes diagnostics to stderr. Its queue holds 128 lines. When full, it drops new lines instead of blocking HTTP requests. The local summary reports `diagnostics_dropped`. A blocked sink can also lose the summary.
+
+SDK workers export off the current-thread runtime. The trace queue holds 256 spans in addition to in-flight work. Batches contain up to 64 spans, with a 250 ms schedule. Exports have a 500 ms request timeout and no application retry loop. On Ctrl+C the binary waits at most two seconds for provider shutdown. `shutdown_ok` reports provider shutdown, not collector persistence. `export_loss_signals` sums `metric_export_failures`, `trace_export_failures`, and `span_queue_drop_signals` across the run, including failures before recovery. Queue signals count SDK warnings, not individual spans.
 
 Stop the collector and repeat the OTLP command to check an outage. To verify both successful export and a blocked receiver without credentials, run:
 

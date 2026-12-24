@@ -44,7 +44,15 @@ class Sink(http.server.BaseHTTPRequestHandler):
 
 
 @contextmanager
-def server(mode, binary="target/release/seda-chat", stall=False, sample="1"):
+def server(
+    mode,
+    binary="target/release/seda-chat",
+    stall=False,
+    sample="1",
+    *,
+    block_logs=False,
+    metric_interval=None,
+):
     with (
         tempfile.TemporaryDirectory() as tmp,
         http.server.ThreadingHTTPServer(("127.0.0.1", 0), Sink) as sink,
@@ -66,10 +74,15 @@ def server(mode, binary="target/release/seda-chat", stall=False, sample="1"):
             SEDA_SAMPLE=sample,
             OTEL_EXPORTER_OTLP_ENDPOINT=f"http://127.0.0.1:{sink.server_port}",
         )
+        if metric_interval is not None:
+            env["OTEL_METRIC_EXPORT_INTERVAL"] = str(metric_interval)
         with (
             tempfile.TemporaryFile() as logs,
             subprocess.Popen(
-                [binary], env=env, stdout=subprocess.PIPE, stderr=logs
+                [binary],
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE if block_logs else logs,
             ) as proc,
         ):
             try:
@@ -80,6 +93,13 @@ def server(mode, binary="target/release/seda-chat", stall=False, sample="1"):
                 sink.db = db
                 yield sink
             finally:
+                if block_logs:
+                    import shutil
+
+                    drain = threading.Thread(
+                        target=shutil.copyfileobj, args=(proc.stderr, logs)
+                    )
+                    drain.start()
                 start = clock()
                 proc.send_signal(signal.SIGINT)
                 watchdog = threading.Timer(4, proc.kill)
@@ -96,6 +116,9 @@ def server(mode, binary="target/release/seda-chat", stall=False, sample="1"):
                     watchdog.cancel()
                     sink.gate.set()
                     sink.shutdown()
+                if block_logs:
+                    drain.join(2)
+                    assert not drain.is_alive()
                 logs.seek(0)
                 sink.logs = logs.read()
                 assert proc.returncode == 0, sink.logs

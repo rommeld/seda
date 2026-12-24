@@ -13,6 +13,7 @@ browser-tests = ["dep:futures-util", "tokio/sync"]
 
 [dependencies]
 tracing.workspace = true
+tracing-appender = "0.2"
 tracing-subscriber = { version = "0.3", features = ["json"] }
 serde_json = "1"
 opentelemetry = { version = "0.31", optional = true }
