@@ -1,8 +1,10 @@
 use crate::command::{ACTION, SendMessage};
+use crate::telemetry::{Notice, Timer};
 use sqlx::{
     SqliteConnection, SqlitePool,
     sqlite::{SqliteConnectOptions, SqliteJournalMode},
 };
+use std::time::Instant;
 use std::{
     collections::{HashMap, hash_map::Entry},
     path::Path,
@@ -14,14 +16,14 @@ use tokio::sync::watch;
 struct Revisions(Arc<Mutex<HashMap<i64, Channel>>>);
 
 struct Channel {
-    sender: watch::Sender<i64>,
+    sender: watch::Sender<Option<Notice>>,
     readers: usize,
 }
 
 pub struct Subscription {
     revisions: Revisions,
     room: i64,
-    pub revision: watch::Receiver<i64>,
+    pub revision: watch::Receiver<Option<Notice>>,
 }
 
 impl Drop for Subscription {
@@ -30,7 +32,9 @@ impl Drop for Subscription {
         if let Entry::Occupied(mut entry) = channels.entry(self.room) {
             let channel = entry.get_mut();
             channel.readers -= 1;
+            tracing::info!(target:"seda.metrics",metric="chat.subscribers",delta=-1_i64);
             if channel.readers == 0 {
+                tracing::info!(target:"seda.metrics",metric="chat.subjects",delta=-1_i64);
                 entry.remove();
             }
         }
@@ -41,10 +45,14 @@ impl Revisions {
     fn subscribe(&self, room: i64) -> Subscription {
         let mut channels = self.0.lock().expect("revision channels");
         let channel = channels.entry(room).or_insert_with(|| Channel {
-            sender: watch::channel(0).0,
+            sender: watch::channel(None).0,
             readers: 0,
         });
+        if channel.readers == 0 {
+            tracing::info!(target:"seda.metrics",metric="chat.subjects",delta=1_i64);
+        }
         channel.readers += 1;
+        tracing::info!(target:"seda.metrics",metric="chat.subscribers",delta=1_i64);
         Subscription {
             revisions: self.clone(),
             room,
@@ -52,17 +60,28 @@ impl Revisions {
         }
     }
 
-    fn publish(&self, room: i64, revision: i64) {
+    fn publish(&self, room: i64, notice: Notice) {
+        let _timer = Timer::new("chat.publish.duration", "watch");
         let channels = self.0.lock().expect("revision channels");
-        if let Some(channel) = channels.get(&room) {
-            channel.sender.send_if_modified(|current| {
-                if revision <= *current {
+        let kind = if let Some(channel) = channels.get(&room) {
+            if channel.sender.send_if_modified(|current| {
+                if current
+                    .as_ref()
+                    .is_some_and(|old| notice.revision <= old.revision)
+                {
                     return false;
                 }
-                *current = revision;
+                *current = Some(notice);
                 true
-            });
-        }
+            }) {
+                "published"
+            } else {
+                "superseded"
+            }
+        } else {
+            "no_subscribers"
+        };
+        tracing::info!(target:"seda.metrics",metric="chat.publications",kind,count=1_u64);
     }
 }
 
@@ -191,6 +210,12 @@ impl Repository {
     }
 
     pub async fn room(&self, id: i64, human: i64) -> Result<Room, Error> {
+        self.snapshot(id, human, "page").await
+    }
+
+    #[tracing::instrument(name = "chat.snapshot", skip_all, fields(kind))]
+    pub async fn snapshot(&self, id: i64, human: i64, kind: &'static str) -> Result<Room, Error> {
+        let _timer = Timer::new("chat.snapshot.duration", kind);
         let mut tx = self.pool.begin().await?;
         member(&mut tx, id, human).await?;
         let revision = sqlx::query_scalar("SELECT revision FROM rooms WHERE id=?")
@@ -204,6 +229,7 @@ impl Repository {
         .fetch_all(&mut *tx)
         .await?;
         tx.commit().await?;
+        tracing::info!(target:"seda.metrics",metric="chat.snapshot.messages",kind,value=messages.len() as f64);
         Ok(Room {
             id,
             revision,
@@ -211,9 +237,14 @@ impl Repository {
         })
     }
 
+    #[tracing::instrument(name = "chat.command", skip_all)]
     pub async fn send(&self, cmd: &SendMessage<'_>) -> Result<Accepted, Error> {
+        let start = Instant::now();
+        let mut attempt = Timer::new("chat.write.duration", "rollback");
         let digest = cmd.digest();
+        let wait = Timer::new("chat.database.wait.duration", "write");
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        drop(wait);
         member(&mut tx, cmd.room, cmd.human).await?;
         let receipt = sqlx::query_as::<_, Receipt>(
             "SELECT action, digest, sequence, revision FROM receipts
@@ -227,11 +258,14 @@ impl Repository {
         if let Some(receipt) = receipt {
             tx.rollback().await?;
             return if receipt.action == ACTION && receipt.digest == digest {
+                attempt.kind = "replay";
                 Ok(receipt.accepted)
             } else {
+                attempt.kind = "conflict";
                 Err(Error::Conflict)
             };
         }
+        let mutation = Timer::new("chat.mutation.duration", "write");
         let count = 1 + cmd.targets().len() as i64;
         let accepted: Accepted = sqlx::query_as(
             "UPDATE rooms SET next_sequence=next_sequence+?1, revision=revision+1
@@ -278,7 +312,11 @@ impl Repository {
             gate.pause().await;
         }
         tx.commit().await?;
-        self.changes.publish(cmd.room, accepted.revision);
+        let notice = Notice::new(accepted.revision);
+        drop(mutation);
+        attempt.kind = "commit";
+        tracing::info!(target:"seda.metrics",metric="chat.message.commit.duration",value=notice.at.duration_since(start).as_secs_f64());
+        self.changes.publish(cmd.room, notice);
         #[cfg(test)]
         if let Some(gate) = &self.after_commit {
             gate.pause().await;
@@ -350,7 +388,10 @@ async fn watchers_see_only_new_commits_in_their_room() {
         gate.resume.notify_one();
     });
     let first = result.unwrap();
-    assert_eq!(*fast.revision.borrow_and_update(), first.revision);
+    assert_eq!(
+        fast.revision.borrow_and_update().as_ref().unwrap().revision,
+        first.revision
+    );
     assert_eq!(repo.send(&command).await.unwrap(), first);
     let conflict = SendMessage::validate(42, 1, KEY, "conflict", vec![], &[]).unwrap();
     assert!(matches!(repo.send(&conflict).await, Err(Error::Conflict)));
@@ -369,7 +410,10 @@ async fn watchers_see_only_new_commits_in_their_room() {
         .await
         .unwrap();
     let second = repo.send(&second).await.unwrap();
-    assert_eq!(*slow.revision.borrow_and_update(), second.revision);
+    assert_eq!(
+        slow.revision.borrow_and_update().as_ref().unwrap().revision,
+        second.revision
+    );
     let snapshot = repo.room(42, 2).await.unwrap();
     assert_eq!(snapshot.revision, second.revision);
     assert_eq!(
@@ -380,7 +424,7 @@ async fn watchers_see_only_new_commits_in_their_room() {
             .collect::<Vec<_>>(),
         [1, 2, 3]
     );
-    repo.changes.publish(42, first.revision);
+    repo.changes.publish(42, Notice::new(first.revision));
     assert!(!slow.revision.has_changed().unwrap());
     assert!(!other.revision.has_changed().unwrap());
     drop(fast);

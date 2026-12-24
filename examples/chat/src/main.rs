@@ -18,6 +18,7 @@ mod request_id;
 mod session;
 #[cfg(test)]
 mod storage_tests;
+mod telemetry;
 #[cfg(test)]
 mod tests;
 mod views;
@@ -40,20 +41,23 @@ async fn main() -> Result<()> {
         .unwrap_or(8080);
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await?;
     let address = listener.local_addr()?;
-    let app = chat(repository)?;
+    let limits = seda::LiveLimits::default();
+    let telemetry = telemetry::start(limits.clone())?;
+    let app = build_chat(repository, limits)?;
     #[cfg(debug_assertions)]
     eprintln!("Local login: http://{address}/login");
     println!("Chat rooms: http://{address}/rooms");
     let mut interrupt = Ok(());
-    seda::serve(listener, request_id::Layer.layer(app), async {
+    let result = seda::serve(listener, request_id::Layer.layer(app), async {
         interrupt = tokio::signal::ctrl_c().await;
     })
-    .await?;
+    .await;
+    telemetry.shutdown();
+    result?;
     interrupt.context("failed to wait for Ctrl+C")
 }
 
-fn internal(error: impl std::fmt::Display) -> WriteError {
-    eprintln!("chat: {error}");
+fn internal(_: impl std::fmt::Display) -> WriteError {
     WriteError::Public(StatusCode::INTERNAL_SERVER_ERROR)
 }
 impl From<Error> for WriteError {
@@ -109,10 +113,6 @@ struct Rooms {
     repository: Repository,
     sessions: Sessions,
     client: Arc<live::Client>,
-}
-
-fn chat(repository: Repository) -> Result<App> {
-    build_chat(repository, seda::LiveLimits::default())
 }
 
 fn build_chat(repository: Repository, limits: seda::LiveLimits) -> Result<App> {

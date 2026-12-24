@@ -8,6 +8,7 @@ publish = false
 workspace = true
 
 [dependencies]
+tracing.workspace = true
 http = "1"
 maud.workspace = true
 thiserror.workspace = true

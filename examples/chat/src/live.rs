@@ -5,7 +5,9 @@ use http::{HeaderValue, Request, Response, StatusCode, header};
 use hyper::body::Incoming;
 use seda::{AppBuilder, Html, LiveLimits, WriteError, Writer, assets::Assets, route};
 
+use crate::telemetry::Timer;
 use crate::{Rooms, repository::Error, views};
+use tracing::Instrument;
 
 route!(pub LIVE, GET, "/rooms/{room}/live", { room: i64 });
 route!(ASSET, GET, "/assets/{fingerprint}/{file}", { fingerprint: String, file: String });
@@ -53,10 +55,19 @@ pub fn register(builder: &mut AppBuilder, rooms: Rooms, limits: LiveLimits) {
 }
 
 fn elements(html: &Html, mode: ElementPatchMode) -> String {
-    PatchElements::new(html.as_str().replace("\r\n", "\n").replace('\r', "\n"))
+    let kind = if matches!(mode, ElementPatchMode::Replace) {
+        "composer"
+    } else {
+        "timeline"
+    };
+    let _timer = Timer::new("chat.patch.encode.duration", kind);
+    let _span = tracing::info_span!("chat.patch.encode", kind).entered();
+    let event = PatchElements::new(html.as_str().replace("\r\n", "\n").replace('\r', "\n"))
         .mode(mode)
         .into_datastar_event()
-        .to_string()
+        .to_string();
+    tracing::info!(target:"seda.metrics",metric="chat.patch.size",kind,value=event.len() as f64);
+    event
 }
 
 pub async fn composer(writer: Writer, html: Html) -> Result<(), WriteError> {
@@ -89,20 +100,44 @@ async fn subscribe(
     let mut revision = None;
     let mut idle = false;
     loop {
-        changes.revision.borrow_and_update();
+        let notice = changes.revision.borrow_and_update().clone();
+        let kind = if revision.is_none() {
+            "initial"
+        } else if idle {
+            "idle"
+        } else {
+            "notification"
+        };
+        let update = tracing::info_span!("chat.update", kind, outcome = tracing::field::Empty);
+        let finish=async {
         let snapshot = if authorized().is_some() {
-            rooms.repository.room(room, session.human).await
+            rooms.repository.snapshot(room, session.human,kind).await
         } else {
             Err(Error::Denied)
         };
         match snapshot {
             Ok(snapshot) if revision.is_none_or(|last| snapshot.revision > last) => {
+                let source=notice.as_ref().filter(|n|kind=="notification" && n.revision==snapshot.revision);
+                if let Some(n)=source { n.link(&update); }
+                let outcome=match kind {
+                    "initial"=>"initial", "idle"=>"recovered", _ if source.is_none()=>"superseded", _=>"matched"
+                };
+                update.record("outcome",outcome);
+                if let Some(last)=revision && snapshot.revision>last+1 {
+                    tracing::info!(target:"seda.metrics",metric="chat.coalesced",count=(snapshot.revision-last-1) as u64);
+                }
+                let mut delivery=Delivery(false);
                 stream
                     .encoded_event(&elements(
                         &views::timeline(&snapshot),
                         ElementPatchMode::Outer,
                     ))
-                    .await?;
+                    .instrument(tracing::info_span!("chat.enqueue")).await?;
+                delivery.0=true;
+                if let Some(n)=source {
+                    tracing::info!(target:"seda.metrics",metric="chat.update.propagation.duration",value=n.at.elapsed().as_secs_f64());
+                }
+                tracing::info!(target:"seda.metrics",metric="chat.deliveries",kind=outcome,count=1_u64);
                 if revision.is_none() {
                     let current =
                         PatchSignals::new(r#"{"chatCurrent":true}"#).into_datastar_event();
@@ -110,18 +145,36 @@ async fn subscribe(
                 }
                 revision = Some(snapshot.revision);
             }
-            Ok(_) if idle => stream.comment("keepalive").await?,
-            Ok(_) => {}
+            Ok(_) => {
+                update.record("outcome","unchanged");
+                tracing::info!(target:"seda.metrics",metric="chat.unchanged",kind,count=1_u64);
+                if idle {stream.comment("keepalive").await?;}
+            }
             Err(Error::Denied) => {
                 let lost = PatchSignals::new(r#"{"chatAccessLost":true}"#).into_datastar_event();
                 stream.encoded_event(&lost.to_string()).await?;
-                return stream.finish().await;
+                return Ok(true);
             }
             Err(error) => return Err(error.into()),
+        }
+        Ok::<_,WriteError>(false)
+        }.instrument(update.clone()).await?;
+        drop(update);
+        if finish {
+            return stream.finish().await;
         }
         idle = tokio::select! {
             result = changes.revision.changed() => { result.map_err(|_| WriteError::Closed)?; false },
             () = tokio::time::sleep(IDLE) => true,
         };
+    }
+}
+
+struct Delivery(bool);
+impl Drop for Delivery {
+    fn drop(&mut self) {
+        if !self.0 {
+            tracing::info!(target:"seda.metrics",metric="chat.drops",kind="enqueue",count=1_u64);
+        }
     }
 }

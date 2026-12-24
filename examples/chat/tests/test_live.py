@@ -1,4 +1,6 @@
 import sqlite3
+import time
+import uuid
 from contextlib import closing
 from urllib.parse import parse_qs, urlsplit
 
@@ -14,6 +16,21 @@ def open_room(page, name):
     login(page, name)
     page.get_by_role("link", name="Room 42").click()
     expect(page.locator("#connection")).to_have_text("Current")
+
+
+def test_submit_to_visible(new_context):
+    alice = new_context().new_page()
+    bob = new_context().new_page()
+    open_room(alice, "Alice")
+    open_room(bob, "Bob")
+    bob.get_by_role("textbox").fill("unsent draft")
+    marker = uuid.uuid4().hex
+    alice.get_by_role("textbox").fill(marker)
+    start = time.monotonic()
+    alice.get_by_role("button", name="Send").click(timeout=5000)
+    expect(bob.locator("#timeline").get_by_text(marker, exact=True)).to_be_visible(timeout=5000)
+    print("submit-to-visible seconds", time.monotonic() - start)
+    expect(bob.get_by_role("textbox")).to_have_value("unsent draft")
 
 
 def test_live_delivery_preserves_the_other_composer(new_context):

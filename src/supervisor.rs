@@ -17,6 +17,7 @@ use seda_writer::{
 use tokio::{sync::oneshot, task::JoinSet, time::timeout};
 
 use crate::ResponseBody;
+use tracing::Instrument;
 
 const FOLLOW_UP: Duration = Duration::from_secs(30);
 
@@ -66,7 +67,7 @@ impl Supervisor {
         let mut tasks = self.tasks.lock().expect("handler task set poisoned");
         if !tasks.stopped {
             while tasks.running.try_join_next().is_some() {}
-            tasks.running.spawn(task);
+            tasks.running.spawn(task.in_current_span());
         }
     }
 
@@ -417,14 +418,33 @@ impl Drop for Report {
         if let Some(done) = self.done.take() {
             let _ = done.send(exit);
         }
-        if !matches!(
+        let kind = match exit {
+            HandlerExit::Completed => "completed",
+            HandlerExit::Cancelled => "cancelled",
+            HandlerExit::Shutdown => "shutdown",
+            HandlerExit::MissingReply => "missing_reply",
+            HandlerExit::Panicked => "panic",
+            HandlerExit::TimedOut => "timeout",
+            HandlerExit::Failed(WriteError::Busy) => "busy",
+            HandlerExit::Failed(_) => "failure",
+        };
+        let committed = self.status.is_some();
+        tracing::info!(target:"seda.metrics",metric="seda.handler.exits",kind,committed,count=1_u64);
+        if matches!(
             exit,
-            HandlerExit::Completed | HandlerExit::Cancelled | HandlerExit::Shutdown
+            HandlerExit::MissingReply
+                | HandlerExit::Panicked
+                | HandlerExit::TimedOut
+                | HandlerExit::Failed(_)
         ) {
-            eprintln!(
-                "Writer handler exited: {exit:?}, committed status: {:?}",
-                self.status
+            tracing::warn!(
+                kind,
+                committed,
+                status = self.status.map(|s| s.as_u16()),
+                "handler exit"
             );
+        } else {
+            tracing::debug!(kind, committed, "handler exit");
         }
         if let Some(observer) = &self.observer {
             observer(exit);

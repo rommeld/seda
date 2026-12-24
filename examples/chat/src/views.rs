@@ -80,6 +80,8 @@ pub fn room(
 }
 
 pub fn timeline(room: &Room) -> Html {
+    let _timer = crate::telemetry::Timer::new("chat.timeline.render.duration", "timeline");
+    let _span = tracing::info_span!("chat.timeline.render").entered();
     Html::from_maud(html! {
         ol id="timeline" aria-label="Messages" style="max-height: 24rem; overflow: auto" { @for message in &room.messages {
             li id=(format!("message-{}-{}", room.id, message.sequence)) {

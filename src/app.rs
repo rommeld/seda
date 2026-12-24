@@ -16,8 +16,10 @@ use http_body_util::{BodyExt, combinators::UnsyncBoxBody};
 use hyper::body::{Body, Bytes, Incoming};
 use seda_path::{Pattern, RequestPath};
 use seda_writer::LiveLimits;
+use std::time::Instant;
 use tokio::sync::oneshot;
 use tower_service::Service;
+use tracing::Instrument;
 
 use crate::{
     HandlerExit, Prefix, Route, WriteError, Writer,
@@ -400,9 +402,13 @@ fn error(status: StatusCode) -> Reply {
 }
 
 impl<B> App<B> {
-    fn resolve(&self, method: &Method, path: RequestPath) -> (Target<B>, bool) {
+    fn resolve(&self, method: &Method, path: RequestPath) -> (Target<B>, bool, &str) {
         let Ok(found) = self.0.matcher.at(&path.canonical) else {
-            return (Target::Fallback(error(StatusCode::NOT_FOUND)), false);
+            return (
+                Target::Fallback(error(StatusCode::NOT_FOUND)),
+                false,
+                "unmatched",
+            );
         };
         let table = &self.0.paths[*found.value];
         let get_fallback = method == Method::HEAD && table.get_fallback;
@@ -410,13 +416,18 @@ impl<B> App<B> {
         let Some(endpoint) = table.methods.get(method) else {
             let mut reply = error(StatusCode::METHOD_NOT_ALLOWED);
             reply.headers_mut().insert(ALLOW, table.allow.clone());
-            return (Target::Fallback(reply), false);
+            return (Target::Fallback(reply), false, &table.pattern.canonical);
         };
         let values = table.pattern.values(path.segments);
-        (Target::Handler(endpoint.clone(), values), get_fallback)
+        (
+            Target::Handler(endpoint.clone(), values),
+            get_fallback,
+            &table.pattern.canonical,
+        )
     }
 
     pub async fn dispatch(&self, request: Request<B>) -> Reply {
+        let start = Instant::now();
         let method = request.method();
         let head = method == Method::HEAD;
         let path = RequestPath::parse(request.uri().path());
@@ -428,10 +439,32 @@ impl<B> App<B> {
             .find(|(prefix, _)| prefix.matches(canonical))
             .map(|(_, chain)| chain.clone())
             .unwrap_or_default();
-        let (target, get_fallback) = match path {
-            Err(_) => (Target::Fallback(error(StatusCode::BAD_REQUEST)), false),
+        let (target, get_fallback, route) = match path {
+            Err(_) => (
+                Target::Fallback(error(StatusCode::BAD_REQUEST)),
+                false,
+                "invalid",
+            ),
             Ok(path) => self.resolve(method, path),
         };
+        let verb = method.clone();
+        let method = match verb.as_str() {
+            m @ ("GET" | "HEAD" | "POST" | "PUT" | "PATCH" | "DELETE" | "OPTIONS" | "TRACE"
+            | "CONNECT") => m,
+            _ => "_OTHER",
+        };
+        let span = tracing::info_span!(
+            "http.server",
+            http.request.method = method,
+            http.route = route,
+            http.response.status_code = tracing::field::Empty
+        );
+        let mut exchange = Exchange {
+            start,
+            span: span.clone(),
+            kind: "cancelled",
+        };
+        tracing::info!(target:"seda.metrics",metric="http.server.active_requests",delta=1_i64);
         let middleware = !scopes.is_empty()
             || matches!(&target, Target::Handler(endpoint, _) if !endpoint.layers.is_empty());
         let (_request_guard, cancelled) = if middleware {
@@ -440,17 +473,36 @@ impl<B> App<B> {
         } else {
             (None, None)
         };
-        let mut response = Next {
-            scopes,
-            index: 0,
-            target,
-            request: RequestScope {
-                server: SERVER.try_with(Clone::clone).ok(),
-                cancelled,
-            },
+        let mut response = async move {
+            Next {
+                scopes,
+                index: 0,
+                target,
+                request: RequestScope {
+                    server: SERVER.try_with(Clone::clone).ok(),
+                    cancelled,
+                },
+            }
+            .run(request)
+            .await
         }
-        .run(request)
+        .instrument(span.clone())
         .await;
+        let status = response.status().as_u16();
+        span.record("http.response.status_code", status);
+        tracing::info!(target:"seda.metrics",parent:&span,metric="seda.http.head.duration",route,method,class=status/100,value=exchange.start.elapsed().as_secs_f64());
+        exchange.kind = if !head
+            && response
+                .headers()
+                .get("content-type")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.split(';').next())
+                .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("text/event-stream"))
+        {
+            "sse"
+        } else {
+            "short"
+        };
         if head {
             if get_fallback
                 && !response.headers().contains_key(TRANSFER_ENCODING)
@@ -468,7 +520,58 @@ impl<B> App<B> {
             }
             *response.body_mut() = ResponseBody::default();
         }
-        response
+        response.map(|body| {
+            MeasuredBody {
+                body,
+                exchange,
+                bytes: 0,
+            }
+            .boxed_unsync()
+        })
+    }
+}
+
+struct Exchange {
+    start: Instant,
+    span: tracing::Span,
+    kind: &'static str,
+}
+impl Drop for Exchange {
+    fn drop(&mut self) {
+        tracing::info!(target:"seda.metrics",parent:&self.span,metric="http.server.request.duration",kind=self.kind,value=self.start.elapsed().as_secs_f64());
+        tracing::info!(target:"seda.metrics",metric="http.server.active_requests",delta=-1_i64);
+    }
+}
+struct MeasuredBody {
+    body: ResponseBody,
+    exchange: Exchange,
+    bytes: u64,
+}
+impl Body for MeasuredBody {
+    type Data = Bytes;
+    type Error = BoxError;
+    fn is_end_stream(&self) -> bool {
+        self.body.is_end_stream()
+    }
+    fn size_hint(&self) -> hyper::body::SizeHint {
+        self.body.size_hint()
+    }
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<hyper::body::Frame<Bytes>, BoxError>>> {
+        let frame = Pin::new(&mut self.body).poll_frame(cx);
+        if let Poll::Ready(Some(Ok(f))) = &frame
+            && let Some(data) = f.data_ref()
+        {
+            self.bytes += data.len() as u64;
+        }
+        frame
+    }
+}
+impl Drop for MeasuredBody {
+    fn drop(&mut self) {
+        tracing::info!(target:"seda.metrics",parent:&self.exchange.span,metric="http.server.response.body.size",value=self.bytes as f64);
     }
 }
 

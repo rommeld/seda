@@ -66,7 +66,7 @@ where
                 .per_field(limits.part_bytes),
         );
     let mut parser = multra::Multipart::with_constraints(
-        request.into_body().into_data_stream(),
+        super::observed(request.into_body()).into_data_stream(),
         boundary,
         constraints,
     )

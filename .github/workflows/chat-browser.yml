@@ -12,6 +12,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v6
+      - run: cargo build --locked -p seda-chat --features otlp
+      - run: uv run --no-project --with opentelemetry-proto==1.38.0 benchmarks/live_signals.py target/debug/seda-chat
       - run: uv run --directory examples/chat --locked playwright install --with-deps chromium
       - run: uv run --directory examples/chat --locked pytest
       - run: uv run --directory examples/chat --locked pytest --reverse
