@@ -16,8 +16,7 @@
 !/benchmarks/src/
 !/benchmarks/src/bin/
 !/benchmarks/src/**/*.rs
-!/benchmarks/baseline.md
-!/benchmarks/live*
+!/benchmarks/live*.py
 !/docs/
 !/docs/decisions/
 !/docs/decisions/telemetry.md
