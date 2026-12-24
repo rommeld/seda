@@ -17,7 +17,7 @@ jobs:
       - run: uv run --directory examples/chat --locked playwright install --with-deps chromium
       - run: uv run --directory examples/chat --locked pytest
       - run: uv run --directory examples/chat --locked pytest --reverse
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: failure()
         with:
           name: chat-browser-failure
