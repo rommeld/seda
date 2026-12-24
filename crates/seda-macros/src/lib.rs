@@ -36,7 +36,6 @@ impl Parse for Declaration {
     }
 }
 
-/// `route!(pub SHOW, GET, "/rooms/{room}", { room: u64 });` declares SHOW and ShowParams.
 #[proc_macro]
 pub fn route(input: TokenStream) -> TokenStream {
     let declaration = parse_macro_input!(input as Declaration);
