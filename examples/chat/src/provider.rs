@@ -64,6 +64,8 @@ pub struct Fake {
     pub finish: Notify,
     pub gated: bool,
     pub failure: Option<Failure>,
+    #[cfg(test)]
+    pub overflow_once: std::sync::atomic::AtomicBool,
 }
 
 pub enum Provider {
@@ -117,6 +119,10 @@ impl Provider {
                 }
                 if let Some(error) = fake.failure {
                     return Err(error);
+                }
+                #[cfg(test)]
+                if fake.overflow_once.swap(false, Ordering::Relaxed) {
+                    return send(&out, "x".repeat(OUTPUT)).await;
                 }
                 send(&out, "!".into()).await
             }

@@ -27,7 +27,7 @@ pub async fn state(repo: &Repository) -> (i64, i64, i64, i64, i64, i64) {
 }
 
 fn send(room: i64, human: i64, key: &str) -> SendMessage<'_> {
-    SendMessage::validate(room, human, key, "hello", vec![], &[]).unwrap()
+    SendMessage::validate(room, human, key, "hello", vec![]).unwrap()
 }
 
 #[tokio::test]
@@ -49,7 +49,7 @@ async fn competing_writers_replay_before_allocation() {
         }
     );
     assert_eq!(state(&left).await, (3, 1, 2, 1, 0, 0));
-    let changed = SendMessage::validate(42, 1, KEY, "other", vec![], &[]).unwrap();
+    let changed = SendMessage::validate(42, 1, KEY, "other", vec![]).unwrap();
     assert!(matches!(right.send(&changed).await, Err(Error::Conflict)));
     sqlx::query("UPDATE receipts SET action='different'")
         .execute(&left.pool)
@@ -93,7 +93,7 @@ async fn rollback_and_frozen_agent_inputs_survive_reopen() {
         UPDATE rooms SET next_sequence=44 WHERE id=42;
         CREATE TRIGGER fail AFTER INSERT ON receipts BEGIN SELECT RAISE(ABORT,'rollback'); END;")
         .execute(&repo.pool).await.unwrap();
-    let cmd = SendMessage::validate(42, 2, KEY, "next", vec![2, 2], &[2]).unwrap();
+    let cmd = SendMessage::validate(42, 2, KEY, "next", vec![2, 2]).unwrap();
     assert!(matches!(repo.send(&cmd).await, Err(Error::Database(_))));
     repo.pool.close().await;
     let repo = Repository::open(file.path()).await.unwrap();

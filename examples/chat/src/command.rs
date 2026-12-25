@@ -24,7 +24,6 @@ impl<'a> SendMessage<'a> {
         key: &'a str,
         text: &'a str,
         mut targets: Vec<i64>,
-        enabled: &[i64],
     ) -> Result<Self, Invalid> {
         if key.len() != 32 || !key.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err(Invalid::Key);
@@ -40,7 +39,7 @@ impl<'a> SendMessage<'a> {
         if targets == [0] {
             targets.clear();
         }
-        if targets.len() > 1 || targets.iter().any(|id| !enabled.contains(id)) {
+        if targets.len() > 1 || targets.iter().any(|id| *id < 1) {
             return Err(Invalid::Draft("Agent unavailable."));
         }
         Ok(Self {
@@ -71,8 +70,8 @@ impl<'a> SendMessage<'a> {
 fn payload_and_command_identity_are_independent() {
     let a = "a".repeat(32);
     let b = "b".repeat(32);
-    let command = |key, text, ids| SendMessage::validate(42, 1, key, text, ids, &[7, 2]).unwrap();
-    assert!(SendMessage::validate(42, 1, &a, "hi", vec![7, 2], &[7, 2]).is_err());
+    let command = |key, text, ids| SendMessage::validate(42, 1, key, text, ids).unwrap();
+    assert!(SendMessage::validate(42, 1, &a, "hi", vec![7, 2]).is_err());
     let first = command(&a, "hi", vec![7, 7]);
     let second = command(&b, "hi", vec![7]);
     assert_ne!(first.key, second.key);

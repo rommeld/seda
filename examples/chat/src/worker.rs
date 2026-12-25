@@ -17,7 +17,7 @@ struct Job {
 }
 
 enum Change<'a> {
-    Claim,
+    Claim(&'a watch::Receiver<bool>),
     Partial(&'a str),
     Finish(Option<&'a str>, Option<Failure>),
 }
@@ -37,8 +37,14 @@ impl Repository {
 
     async fn transition(&self, job: Job, change: Change<'_>) -> Result<bool> {
         let _timer = Timer::new("chat.write.duration", "agent");
+        #[cfg(test)]
+        if matches!(change, Change::Claim(_)) {
+            self.claiming.notify_one();
+        }
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let (from, to, state, body, failure) = match change {
-            Change::Claim => ("queued", "running", "Streaming", None, None),
+            Change::Claim(stop) if *stop.borrow() => return Ok(false),
+            Change::Claim(_) => ("queued", "running", "Streaming", None, None),
             Change::Partial(body) => ("running", "running", "Streaming", Some(body), None),
             Change::Finish(body, None) => ("running", "completed", "Complete", body, None),
             Change::Finish(body, Some(error)) => (
@@ -53,7 +59,6 @@ impl Repository {
                 Some(error.category()),
             ),
         };
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let times: Option<(Option<i64>, Option<i64>)> = sqlx::query_as(
             "UPDATE runs SET status=?1,failure=?2,
             claimed_ms=CASE WHEN status='queued' THEN CAST(unixepoch('subsec')*1000 AS INTEGER) ELSE claimed_ms END,
@@ -177,7 +182,7 @@ pub async fn run(
         };
         #[cfg(feature = "browser-tests")]
         crate::browser::delay("queue").await;
-        if *stop.borrow() || !repo.transition(job, Change::Claim).await? {
+        if *stop.borrow() || !repo.transition(job, Change::Claim(&stop)).await? {
             continue;
         }
         let span = tracing::info_span!("chat.agent.attempt");

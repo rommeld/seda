@@ -236,16 +236,22 @@ impl Rooms {
         }
         let action = SEND.action(&params).map_err(internal)?;
         draft.agents = self.repository.agents(room).await?;
-        let enabled: Vec<_> = draft.agents.iter().map(|a| a.0).collect();
-        let cmd = match SendMessage::validate(
+        let validation = SendMessage::validate(
             room,
             session.human,
             &draft.submission_key,
             &draft.message,
             draft.agent_id.clone(),
-            &enabled,
-        ) {
-            Ok(cmd) => cmd,
+        );
+        let result = match validation {
+            Ok(cmd) => match self.repository.send(&cmd).await {
+                Err(Error::Agent) => Err(Invalid::Draft("Agent unavailable.")),
+                accepted => Ok(accepted?),
+            },
+            Err(error) => Err(error),
+        };
+        match result {
+            Ok(_) => (),
             Err(Invalid::Key) => return Err(WriteError::Public(StatusCode::BAD_REQUEST)),
             Err(Invalid::TooLarge) => {
                 return Err(WriteError::Public(StatusCode::PAYLOAD_TOO_LARGE));
@@ -274,7 +280,6 @@ impl Rooms {
             .map_err(internal)?
             .parse()
             .map_err(internal)?;
-        self.repository.send(&cmd).await?;
         if datastar {
             let draft = Draft {
                 agents: draft.agents,

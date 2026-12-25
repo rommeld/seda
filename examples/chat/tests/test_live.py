@@ -1,4 +1,8 @@
+import json
+import os
+import platform
 import sqlite3
+import subprocess
 import time
 import uuid
 from contextlib import closing
@@ -10,6 +14,35 @@ from playwright.sync_api import expect
 from test_chat import login
 
 pytestmark = pytest.mark.live_chat
+
+
+@pytest.mark.skipif(os.getenv("SEDA_OLLAMA_SMOKE") != "1", reason="requires local Ollama")
+@pytest.mark.parametrize("chat_url", ["ollama"], indirect=True)
+def test_ollama_turn(chat_url, new_context, tmp_path):
+    alice = new_context().new_page()
+    bob = new_context().new_page()
+    open_room(alice, "Alice")
+    open_room(bob, "Bob")
+    with closing(sqlite3.connect(tmp_path / "chat.sqlite")) as db:
+        config = db.execute("SELECT config FROM agents WHERE room=42 AND id=8").fetchone()[0]
+    tag = json.loads(config)["model"]
+    tags = alice.request.get("http://127.0.0.1:11434/api/tags", max_redirects=0)
+    assert tags.ok
+    digest = next((m["digest"] for m in tags.json()["models"] if m["name"] == tag), None)
+    assert digest, f"Install {tag} before running the smoke test"
+    revision = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+    print(platform.system(), platform.machine(), "127.0.0.1:11434", tag, digest, revision, "telemetry=local")
+    alice.get_by_label("Assistant").check()
+    alice.get_by_role("textbox").fill("Name a planet in one short sentence.")
+    start = time.monotonic()
+    alice.get_by_role("button", name="Send").click()
+    row = bob.locator("#message-42-3")
+    expect(row.locator("p")).to_be_visible(timeout=95000)
+    expect(row.locator("p")).not_to_have_text("", timeout=95000)
+    print("second browser visible seconds", time.monotonic() - start)
+    expect(row.locator("span")).to_have_text("Complete", timeout=95000)
+    expect(row.locator("strong")).to_have_text("Assistant")
+    expect(bob.locator("#timeline li")).to_have_count(3)
 
 
 @pytest.mark.parametrize("names", [("Alice", "Bob"), ("Bob", "Alice")])

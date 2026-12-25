@@ -43,6 +43,10 @@ def chat_url(chat_binary, output_path, tmp_path, request):
     env = {**os.environ, "SEDA_CHAT_PORT": "0", "SEDA_CHAT_DB": str(tmp_path / "chat.sqlite")}
     env.pop("SEDA_TEST_MISS_FIRST_TWO", None)
     env["SEDA_CHAT_PROVIDER"] = "gated"
+    smoke = getattr(request, "param", None) == "ollama"
+    if smoke:
+        env.update(SEDA_CHAT_PROVIDER="ollama", SEDA_OLLAMA_ADDR="127.0.0.1:11434", SEDA_TELEMETRY="local")
+        env.pop("SEDA_TEST_DELAY", None)
     if getattr(request, "param", None) == "miss-first-two":
         env["SEDA_TEST_MISS_FIRST_TWO"] = "1"
     with log_path.open("w") as log, subprocess.Popen(
@@ -68,6 +72,12 @@ def chat_url(chat_binary, output_path, tmp_path, request):
                 except subprocess.TimeoutExpired:
                     server.kill()
                     server.wait()
+    if smoke:
+        metrics = json.loads(log_path.read_text().splitlines()[-1])["metrics"]
+        for stage, clock in [("queue", "wall"), ("first", "monotonic"), ("attempt", "monotonic")]:
+            sample = metrics.get(f"chat.agent.{stage}.duration kind={clock}")
+            print(stage, "seconds", sample["sum"] if sample else "unavailable")
+            assert sample and sample["n"] == 1
 
 
 @pytest.fixture

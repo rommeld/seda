@@ -44,7 +44,7 @@ async fn upgrade_existing_reservation() {
 }
 
 async fn enqueue(repo: &Repository, key: &str) {
-    let cmd = SendMessage::validate(42, 1, key, "hello", vec![8, 8], &[8]).unwrap();
+    let cmd = SendMessage::validate(42, 1, key, "hello", vec![8, 8]).unwrap();
     repo.send(&cmd).await.unwrap();
 }
 
@@ -68,12 +68,44 @@ async fn wait(repo: &Repository, sequence: i64, state: &str) -> String {
 }
 
 #[tokio::test]
+async fn shutdown_while_waiting_for_write_lock_preserves_queue() {
+    let (file, repo) = database().await;
+    enqueue(&repo, KEY).await;
+    let lock = repo.pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
+    let fake = Arc::new(Fake::default());
+    let (stop, rx) = watch::channel(false);
+    let task = tokio::spawn(run(repo.clone(), Provider::Fake(fake.clone()), rx));
+    tokio::time::timeout(Duration::from_secs(5), repo.claiming.notified())
+        .await
+        .unwrap();
+    stop.send_replace(true);
+    lock.rollback().await.unwrap();
+    task.await.unwrap().unwrap();
+    repo.pool.close().await;
+    let repo = Repository::open(file.path()).await.unwrap();
+    repo.recover().await.unwrap();
+    let row: (String, Option<i64>) = sqlx::query_as("SELECT status,claimed_ms FROM runs")
+        .fetch_one(&repo.pool)
+        .await
+        .unwrap();
+    assert_eq!(row, ("queued".into(), None));
+    assert_eq!(fake.calls.load(Ordering::Relaxed), 0);
+    let (stop, rx) = watch::channel(false);
+    let task = tokio::spawn(run(repo.clone(), Provider::Fake(fake.clone()), rx));
+    wait(&repo, 3, "Complete").await;
+    stop.send_replace(true);
+    task.await.unwrap().unwrap();
+    assert_eq!(fake.calls.load(Ordering::Relaxed), 1);
+}
+
+#[tokio::test]
 async fn restart_claim_and_frozen_history() {
     let (file, repo) = database().await;
     enqueue(&repo, KEY).await;
+    let (_stop, rx) = watch::channel(false);
     let (a, b) = tokio::join!(
-        repo.transition(JOB, Change::Claim),
-        repo.transition(JOB, Change::Claim)
+        repo.transition(JOB, Change::Claim(&rx)),
+        repo.transition(JOB, Change::Claim(&rx))
     );
     assert_ne!(a.unwrap(), b.unwrap());
     repo.transition(JOB, Change::Partial("saved"))
@@ -129,9 +161,9 @@ async fn full_queue_only_refuses_agent_turns() {
     for i in 0..16 {
         enqueue(&repo, &format!("{i:032x}")).await;
     }
-    let cmd = SendMessage::validate(42, 1, KEY, "agent", vec![8], &[8]).unwrap();
+    let cmd = SendMessage::validate(42, 1, KEY, "agent", vec![8]).unwrap();
     assert!(matches!(repo.send(&cmd).await, Err(crate::Error::Agent)));
-    let human = SendMessage::validate(42, 1, KEY, "human", vec![], &[]).unwrap();
+    let human = SendMessage::validate(42, 1, KEY, "human", vec![]).unwrap();
     assert_eq!(repo.send(&human).await.unwrap().sequence, 34);
 }
 
@@ -166,7 +198,7 @@ async fn revoked_and_blocked_attempts_release_capacity() {
     assert_eq!(repo.subscribers(42), 0);
     fake.finish.notify_one();
     assert_eq!(wait(&repo, 5, "Failed").await, partial);
-    let human = SendMessage::validate(42, 2, KEY, "still here", vec![], &[]).unwrap();
+    let human = SendMessage::validate(42, 2, KEY, "still here", vec![]).unwrap();
     repo.send(&human).await.unwrap();
     enqueue(&repo, &"e".repeat(32)).await;
     fake.started.notified().await;

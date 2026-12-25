@@ -10,6 +10,8 @@ Room 42 also offers one local Assistant. Room 43 only shows example replies.
 
 ## Verify a local reply
 
+For an automated two-browser smoke test, start Ollama on `127.0.0.1:11434` with `llama3.2:1b` installed. From `examples/chat`, run `SEDA_OLLAMA_SMOKE=1 uv run pytest -s -k test_ollama_turn`. The test uses a fresh database and prints model identity and timings. Normal test runs skip it.
+
 1. Use one process per SQLite file. Set `SEDA_TELEMETRY=local` for aggregate timings.
 2. Leave `SEDA_CHAT_PROVIDER=fake` for offline use. For Ollama, start a local server with `llama3.2:1b` installed. Run `SEDA_CHAT_PROVIDER=ollama SEDA_TELEMETRY=local cargo run --locked -p seda-chat`. Set `SEDA_OLLAMA_ADDR` to change the loopback socket from `127.0.0.1:11434`.
 3. Open room 42 as Alice and Bob in separate browser profiles. Select **Assistant** and send a message as Alice. Check Bob's tab for the first text and the completed reply in the same row.

@@ -28,6 +28,8 @@ pub struct Repository {
     pub after_commit: Option<Gate>,
     #[cfg(test)]
     pub idle: std::sync::Arc<tokio::sync::Notify>,
+    #[cfg(test)]
+    pub claiming: std::sync::Arc<tokio::sync::Notify>,
 }
 
 #[cfg(test)]
@@ -125,6 +127,8 @@ impl Repository {
             after_commit: None,
             #[cfg(test)]
             idle: Default::default(),
+            #[cfg(test)]
+            claiming: Default::default(),
         })
     }
 
@@ -355,7 +359,7 @@ async fn watchers_see_only_new_commits_in_their_room() {
     let mut gated = repo.clone();
     let gate = Gate::default();
     gated.before_commit = Some(gate.clone());
-    let command = SendMessage::validate(42, 1, KEY, "first", vec![], &[]).unwrap();
+    let command = SendMessage::validate(42, 1, KEY, "first", vec![]).unwrap();
     let (result, ()) = tokio::join!(gated.send(&command), async {
         gate.reached.notified().await;
         assert!(fast.try_recv().is_none());
@@ -369,7 +373,7 @@ async fn watchers_see_only_new_commits_in_their_room() {
         first.revision
     );
     assert_eq!(repo.send(&command).await.unwrap(), first);
-    let conflict = SendMessage::validate(42, 1, KEY, "conflict", vec![], &[]).unwrap();
+    let conflict = SendMessage::validate(42, 1, KEY, "conflict", vec![]).unwrap();
     assert!(matches!(repo.send(&conflict).await, Err(Error::Conflict)));
     sqlx::query(
         "CREATE TRIGGER fail AFTER INSERT ON receipts BEGIN SELECT RAISE(ABORT,'rollback'); END",
@@ -378,7 +382,7 @@ async fn watchers_see_only_new_commits_in_their_room() {
     .await
     .unwrap();
     let key = "b".repeat(32);
-    let second = SendMessage::validate(42, 1, &key, "second", vec![], &[]).unwrap();
+    let second = SendMessage::validate(42, 1, &key, "second", vec![]).unwrap();
     assert!(matches!(repo.send(&second).await, Err(Error::Database(_))));
     assert!(fast.try_recv().is_none());
     sqlx::query("DROP TRIGGER fail")
