@@ -334,7 +334,7 @@ async fn timeline_keeps_the_latest_hundred_and_trims_expensive_rows() {
     assert_eq!(room.messages.len(), 100);
     assert_eq!(room.messages[0].sequence, 3);
     assert_eq!(
-        crate::views::timeline(&room)
+        crate::views::timeline(&room, "")
             .as_str()
             .matches("<li ")
             .count(),
@@ -454,7 +454,7 @@ async fn a_stalled_socket_expires_without_stalling_another_viewer() {
         let mut recovered = EventStream::open(&server, &bob).await;
         assert_eq!(recovered.next().await.unwrap(), latest);
         let room = repo.room(42, 2).await.unwrap();
-        assert!(latest.contains(crate::views::timeline(&room).as_str()));
+        assert!(latest.contains(crate::views::timeline(&room, "").as_str()));
         drop((recovered, healthy));
         while repo.subscribers(42) != 0
             || limits.stats().active_streams != 0
@@ -539,11 +539,11 @@ async fn live_initial_snapshot_wins_subscription_race_and_emits_exact_bytes() {
         concat!(
             "event: datastar-patch-elements\n",
             "data: elements <ol id=\"timeline\" aria-label=\"Messages\" style=\"max-height: 24rem; overflow: auto\">",
-            "<li id=\"message-42-1\"><strong>System</strong><p style=\"white-space: pre-wrap\">Welcome to room 42!</p><span>Complete</span></li>",
+            "<li id=\"message-42-1\"><strong>System</strong><p style=\"white-space: pre-wrap\">Welcome to room 42!</p><small>Agent · #1 </small><span>Complete</span></li>",
             "<li id=\"message-42-2\"><strong>Alice</strong><p style=\"white-space: pre-wrap\">line\n",
             "data: elements \n",
             "data: elements event: fake\n",
-            "data: elements &quot;&lt;button&gt;send&lt;/button&gt;</p><span>Complete</span></li></ol>\n\n",
+            "data: elements &quot;&lt;button&gt;send&lt;/button&gt;</p><small>Human · #2 </small><span>Complete</span></li></ol>\n\n",
         )
     );
     assert_eq!(

@@ -6,16 +6,19 @@ Set `SEDA_CHAT_DB` to choose a SQLite file. The default is `chat.sqlite` in
 the working directory. Restarting clears sessions but preserves messages and receipts.
 
 The form accepts up to 4096 bytes of nonblank UTF-8 text. It defaults to human-only chat.
-Room 42 also offers one local Assistant. Room 43 only shows example replies.
+Fresh databases offer Planner and Critic in room 42. Select either or both.
+Upgrades preserve a customized or previously used Assistant. Room 43 only shows example replies.
+Only the author can cancel a queued or streaming reply. Cancellation keeps saved text and stops local consumption, not necessarily remote processing or billing.
+Retry a failed or interrupted reply to reuse its original settings and history. Cancelled replies cannot be retried. Send a new message for fresh context.
 
-## Test one real reply
+## Test real replies
 
 Run one of these commands from `examples/chat`. Both tests use a fresh database and two Chromium sessions. CI skips both, even if you set the flags.
 
 - **Ollama:** Start Ollama on `127.0.0.1:11434` with `llama3.2:1b` installed. Run `SEDA_OLLAMA_SMOKE=1 uv run --locked pytest --tracing off -s -k test_ollama_turn`.
 - **Codex:** Check out Cupel beside Seda and sign in with `/login openai-codex` in Cupel. Run `SEDA_CODEX_SMOKE=1 uv run --locked pytest --tracing off -s -k test_codex_turn` with Rust nightly.
 
-The [Codex helper](tests/codex/turn.rs) accepts one fixed test conversation on loopback. It sends that conversation to OpenAI using your Codex subscription, without tools or retries. Only the helper uses Cupel's login. Do not copy credentials into Seda or GitHub. This test checks chat delivery with Codex, not Ollama compatibility.
+The [Codex helper](tests/codex/turn.rs) accepts one fixed test conversation on loopback per profile. It sends two requests in separate tests to OpenAI using your Codex subscription, without tools or retries. Only the helper uses Cupel's login. Do not copy credentials into Seda or GitHub. This test checks chat delivery with Codex, not Ollama compatibility.
 
 Record the provider, requested model, available model identity, host, revision, telemetry mode, and four timings. Report missing values as unavailable. Do not share browser traces, cookies, or message text.
 
@@ -23,7 +26,7 @@ Record the provider, requested model, available model identity, host, revision, 
 
 1. Use one process per SQLite file. Set `SEDA_TELEMETRY=local` for aggregate timings.
 2. Leave `SEDA_CHAT_PROVIDER=fake` for offline use. For Ollama, start a local server with `llama3.2:1b` installed. Run `SEDA_CHAT_PROVIDER=ollama SEDA_TELEMETRY=local cargo run --locked -p seda-chat`. Set `SEDA_OLLAMA_ADDR` to change the loopback socket from `127.0.0.1:11434`.
-3. Open room 42 as Alice and Bob in separate browser profiles. Select **Assistant** and send a message as Alice. Check Bob's tab for the first text and the completed reply in the same row.
+3. Open room 42 as Alice and Bob in separate browser profiles. Select **Planner** and **Critic** and send a message as Alice. Check Bob's tab for the first text and the completed replies in their reserved rows.
 4. Press Ctrl+C. Read `chat.agent.queue.duration` for wall-clock queue time. `chat.agent.first.duration` and `chat.agent.attempt.duration` use a monotonic clock. All three report seconds. Record the model tag and digest from `/api/tags`, host, Git revision, and telemetry mode. Exclude message text. Report missing samples as unavailable.
 
 To change the room model, update `agents.config` and increment `version` before sending. For example:
@@ -34,9 +37,9 @@ UPDATE agents SET version=version+1, enabled=1,
 WHERE room=42 AND id=8;
 ```
 
-The worker uses the saved settings and the newest completed messages through the trigger. It keeps at most 100 messages and budgets 6656 bytes including instructions and message overhead. The local cost limits are one active call, 16 queued turns, 8192 context tokens, 1024 generated tokens, 16 KiB of visible output, and 90 seconds per call. After a restart, queued turns resume. Running turns become interrupted without another call.
+The worker uses the saved settings and the newest completed messages through the trigger. It budgets 1024 bytes for instructions and 5632 bytes for up to 100 messages including overhead. The limits are two active calls per room, three globally, 16 queued turns, 8192 context tokens, 1024 generated tokens, 16 KiB of visible output, and 90 seconds per call. After a restart, queued turns resume. Running turns become interrupted without another call.
 
-For a two-viewer comparison, run `SEDA_TELEMETRY=local uv run pytest -s -k compare_turns` from `examples/chat`. Compare the printed browser times with the shutdown summaries in `test-results/*compare*/server.log`. Repeat with `SEDA_TEST_DELAY` set to `queue`, `provider`, or `delivery` to add 300 ms to that stage. For M09 repeat with two agents and check each reserved position independently.
+From `examples/chat`, run `SEDA_COMPARE=1 SEDA_TELEMETRY=local uv run --locked pytest --tracing off -s -k compare_siblings`. Each row shows the condition, sample number, Bob's submit to Alice's Datastar event and visible marker, and total round time in milliseconds. Compare the times with the shutdown summaries in `test-results/*compare*/server.log`. Set `SEDA_TEST_DELAY` to `queue`, `provider`, or `delivery` to add 300 ms to that stage. Run `uv run --locked pytest -k room_42` for the seeded conversation.
 
 ## Verify receipt identity
 The server identifies a send by room, account, and a 32-digit hexadecimal key.

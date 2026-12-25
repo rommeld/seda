@@ -12,7 +12,9 @@ pub const OUTPUT: usize = 16384;
 const RECORD: usize = 65536;
 #[cfg(test)]
 mod tests;
+#[derive(Clone, Default)]
 pub struct Prompt {
+    pub identity: (i64, i64, i64),
     pub version: i64,
     pub model: String,
     pub instructions: String,
@@ -56,6 +58,8 @@ impl Failure {
 
 #[derive(Default)]
 pub struct Fake {
+    #[cfg(any(test, feature = "browser-tests"))]
+    pub controls: std::sync::Mutex<std::collections::HashMap<Identity, Arc<Control>>>,
     pub calls: AtomicUsize,
     pub started: Notify,
     pub first: Notify,
@@ -68,6 +72,29 @@ pub struct Fake {
     pub overflow_once: std::sync::atomic::AtomicBool,
 }
 
+#[cfg(any(test, feature = "browser-tests"))]
+type Identity = (i64, i64, i64);
+#[cfg(any(test, feature = "browser-tests"))]
+#[derive(Default)]
+pub struct Control {
+    pub inputs: std::sync::Mutex<Vec<Prompt>>,
+    pub entered: Notify,
+    pub first: Notify,
+    pub finish: Notify,
+    pub error: std::sync::Mutex<Option<Failure>>,
+}
+#[cfg(any(test, feature = "browser-tests"))]
+impl Fake {
+    pub fn control(&self, id: Identity) -> Arc<Control> {
+        self.controls
+            .lock()
+            .expect("controls")
+            .entry(id)
+            .or_default()
+            .clone()
+    }
+}
+#[derive(Clone)]
 pub enum Provider {
     Fake(Arc<Fake>),
     Ollama(reqwest::Client, SocketAddr),
@@ -101,13 +128,28 @@ impl Provider {
     }
 
     pub async fn stream(&self, prompt: Prompt, out: Sender) -> Result<()> {
-        if prompt.version < 1 || prompt.model.is_empty() {
+        if prompt.identity.2 < 1 || prompt.version < 1 || prompt.model.is_empty() {
             return Err(Failure::Configuration);
         }
         match self {
             Self::Fake(fake) => {
                 fake.calls.fetch_add(1, Ordering::Relaxed);
                 fake.started.notify_one();
+                #[cfg(any(test, feature = "browser-tests"))]
+                if let Some(control) = {
+                    let map = fake.controls.lock().expect("controls");
+                    map.get(&prompt.identity).cloned()
+                } {
+                    control.inputs.lock().expect("inputs").push(prompt);
+                    control.entered.notify_one();
+                    control.first.notified().await;
+                    send(&out, "@Planner <b>partial</b>".into()).await?;
+                    control.finish.notified().await;
+                    if let Some(error) = *control.error.lock().expect("error") {
+                        return Err(error);
+                    }
+                    return send(&out, "!".into()).await;
+                }
                 send(&out, String::new()).await?;
                 if fake.gated {
                     fake.first.notified().await;

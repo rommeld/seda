@@ -10,10 +10,82 @@ use tokio::{
 };
 use tracing::Instrument;
 
-#[derive(sqlx::FromRow, Clone, Copy)]
-struct Job {
-    room: i64,
-    output: i64,
+use std::{
+    collections::{HashMap, VecDeque},
+    sync::{Arc, Mutex},
+};
+use tokio::sync::oneshot;
+
+#[derive(sqlx::FromRow, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Job {
+    pub room: i64,
+    pub output: i64,
+}
+
+#[derive(Default)]
+pub struct Slots {
+    active: Mutex<HashMap<Job, Option<oneshot::Sender<()>>>>,
+    sources: Mutex<VecDeque<(Job, Vec<Notice>)>>,
+}
+
+struct Permit(Arc<Slots>, Job);
+impl Drop for Permit {
+    fn drop(&mut self) {
+        self.0.active.lock().expect("active slots").remove(&self.1);
+    }
+}
+
+impl Slots {
+    pub fn enqueue(&self, job: Job, command: Notice, previous: Option<Job>) {
+        let mut sources = self.sources.lock().expect("attempt links");
+        let mut links = vec![command];
+        if let Some(old) = previous
+            && let Some((_, contexts)) = sources.iter().rev().find(|(j, _)| *j == old)
+        {
+            links.extend_from_slice(contexts);
+        }
+        sources.push_back((job, links));
+        if sources.len() > 128 {
+            sources.pop_front();
+        }
+    }
+    fn span(&self, job: Job) -> tracing::Span {
+        let span = tracing::info_span!("chat.agent.attempt");
+        let mut sources = self.sources.lock().expect("attempt links");
+        if let Some(i) = sources.iter().position(|(j, _)| *j == job) {
+            for source in sources.remove(i).expect("matched job").1 {
+                source.link(&span);
+            }
+        }
+        sources.push_back((job, vec![span.in_scope(|| Notice::new(0))]));
+        if sources.len() > 128 {
+            sources.pop_front();
+        }
+        span
+    }
+    pub fn cancel(&self, job: Job) {
+        if let Some(sender) = self
+            .active
+            .lock()
+            .expect("active slots")
+            .get_mut(&job)
+            .and_then(Option::take)
+        {
+            let _ = sender.send(());
+        }
+    }
+    fn reserve(self: &Arc<Self>, job: Job) -> Option<(Permit, oneshot::Receiver<()>)> {
+        let mut active = self.active.lock().expect("active slots");
+        if active.len() >= 3
+            || active.contains_key(&job)
+            || active.keys().filter(|j| j.room == job.room).count() >= 2
+        {
+            return None;
+        }
+        let (tx, rx) = oneshot::channel();
+        active.insert(job, Some(tx));
+        Some((Permit(self.clone(), job), rx))
+    }
 }
 
 enum Change<'a> {
@@ -106,8 +178,8 @@ impl Repository {
     }
 
     async fn prompt(&self, job: Job) -> Result<Prompt, Failure> {
-        let (version,config,trigger):(i64,String,i64)=sqlx::query_as(
-            "SELECT r.version,r.config,r.trigger_sequence FROM runs r
+        let (version,config,trigger,attempt):(i64,String,i64,i64)=sqlx::query_as(
+            "SELECT r.version,r.config,r.trigger_sequence,r.attempt FROM runs r
             JOIN members m ON m.room=r.room AND m.human=r.human JOIN agents a ON a.room=r.room AND a.id=r.agent
             WHERE r.room=? AND r.output=? AND a.enabled=1 AND r.status='running'",
         )
@@ -134,9 +206,10 @@ impl Repository {
         if inputs.first().map(|row| row.0) != Some(trigger) {
             return Err(Failure::Configuration);
         }
-        let mut remaining = 6656usize
-            .checked_sub(settings.instructions.len())
-            .ok_or(Failure::Limit)?;
+        if settings.instructions.len() > 1024 {
+            return Err(Failure::Limit);
+        }
+        let mut remaining = 5632;
         let mut history = Vec::new();
         for (_, speaker, text) in inputs {
             let line = format!("{speaker}: {text}");
@@ -152,6 +225,7 @@ impl Repository {
         }
         history.reverse();
         Ok(Prompt {
+            identity: (job.room, job.output, attempt),
             version,
             model: settings.model,
             instructions: settings.instructions,
@@ -166,43 +240,60 @@ pub async fn run(
     mut stop: watch::Receiver<bool>,
 ) -> Result<()> {
     let mut wake = repo.wake.subscribe();
+    let mut tasks = tokio::task::JoinSet::new();
     while !*stop.borrow() {
-        let next=sqlx::query_as::<_,Job>(
-            "SELECT room,output FROM runs WHERE status='queued' ORDER BY enqueued_ms,room,output LIMIT 1",
-        ).fetch_optional(&repo.pool).await?;
-        let Some(job) = next else {
+        while let Some(done) = tasks.try_join_next() {
+            done??;
+        }
+        let queued=sqlx::query_as::<_,Job>(
+            "SELECT room,output FROM runs WHERE status='queued' ORDER BY enqueued_ms,room,output LIMIT 16",
+        ).fetch_all(&repo.pool).await?;
+        let Some((permit, mut cancel)) = queued.into_iter().find_map(|job| repo.slots.reserve(job))
+        else {
             #[cfg(test)]
-            repo.idle.notify_one();
+            if tasks.is_empty() {
+                repo.idle.notify_one();
+            }
             tokio::select! {
+                Some(done)=tasks.join_next(),if !tasks.is_empty()=>done??,
                 _ = wake.changed() => (),
                 _ = tokio::time::sleep(Duration::from_secs(2)) => (),
                 _ = stop.changed() => break,
             }
             continue;
         };
+        let job = permit.1;
         #[cfg(feature = "browser-tests")]
         crate::browser::delay("queue").await;
         if *stop.borrow() || !repo.transition(job, Change::Claim(&stop)).await? {
             continue;
         }
-        let span = tracing::info_span!("chat.agent.attempt");
-        if let Some((room, output, source)) = wake.borrow_and_update().as_ref()
-            && (*room, *output) == (job.room, job.output)
-        {
-            source.link(&span);
-        }
-        async {
-            let _timer = Timer::new("chat.agent.attempt.duration", "monotonic");
-            let mut text = String::new();
-            let outcome = match repo.prompt(job).await {
-                Ok(prompt) => generate(&repo, job, &provider, prompt, &mut text, &mut stop).await,
-                Err(error) => Err(error),
-            };
-            repo.transition(job, Change::Finish(Some(&text), outcome.err()))
-                .await
-        }
-        .instrument(span)
-        .await?;
+        let span = repo.slots.span(job);
+        let repo = repo.clone();
+        let provider = provider.clone();
+        let mut stop = stop.clone();
+        tasks.spawn(
+            async move {
+                let _permit = permit;
+                let _timer = Timer::new("chat.agent.attempt.duration", "monotonic");
+                let mut text = String::new();
+                let outcome = tokio::select! {
+                    biased;
+                    _=&mut cancel=>return Ok::<_,anyhow::Error>(()),
+                    result=async {
+                        let prompt=repo.prompt(job).await?;
+                        generate(&repo,job,&provider,prompt,&mut text,&mut stop).await
+                    }=>result,
+                };
+                repo.transition(job, Change::Finish(Some(&text), outcome.err()))
+                    .await?;
+                Ok(())
+            }
+            .instrument(span),
+        );
+    }
+    while let Some(done) = tasks.join_next().await {
+        done??;
     }
     Ok(())
 }

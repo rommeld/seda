@@ -73,7 +73,8 @@ pub fn room(
             section id=(format!("room-{}", room.id)) data-init="@chatLive()" data-live-url=(live) {
                 h1 { (&title) }
                 div { span id="connection" role="status" {} button id="reconnect" type="button" hidden { "Reconnect" } }
-                (timeline(room))
+                div id="announcements" aria-live="polite" {}
+                (timeline(room,&draft.csrf))
                 (composer(action, draft, error))
                 @if let Some(id) = request_id { small id="request-id" { (id) } }
             }
@@ -81,7 +82,7 @@ pub fn room(
     )
 }
 
-pub fn timeline(room: &Room) -> Html {
+pub fn timeline(room: &Room, csrf: &str) -> Html {
     let _timer = crate::telemetry::Timer::new("chat.timeline.render.duration", "timeline");
     let _span = tracing::info_span!("chat.timeline.render").entered();
     const WRAPPER_AND_HEADER_BYTES: usize = 256;
@@ -91,7 +92,14 @@ pub fn timeline(room: &Room) -> Html {
         let row = Html::from_maud(html! {
             li id=(format!("message-{}-{}", room.id, message.sequence)) {
                 (message_content(&message.author, &message.body))
+                small {
+                    @if message.agent.is_some() {"Agent"} @else {"Human"}
+                    @if let Some(question)=message.trigger_sequence {" · reply to #" (question)}
+                    @if let Some(previous)=message.predecessor {" · retry of #" (previous)}
+                    " · #" (message.sequence) " "
+                }
                 span { (&message.state) }
+                @if message.owned { (controls(room.id,message.sequence,&message.state,csrf)) }
             }
         });
         let charge = row.as_str().len()
@@ -104,6 +112,29 @@ pub fn timeline(room: &Room) -> Html {
     }
     Html::from_maud(html! {
         ol id="timeline" aria-label="Messages" style="max-height: 24rem; overflow: auto" { @for row in rows.iter().rev() {(row)} }
+    })
+}
+
+fn controls(room: i64, run: i64, state: &str, csrf: &str) -> Html {
+    let (action, label, note) = match state {
+        "Queued" | "Streaming" => (
+            crate::CANCEL.action(&crate::CancelParams { room, run }),
+            "Cancel",
+            "Remote processing may continue.",
+        ),
+        "Failed" | "Interrupted" => (
+            crate::RETRY.action(&crate::RetryParams { room, run }),
+            "Retry",
+            "Uses the original history and settings.",
+        ),
+        _ => return Html::from_maud(html! {}),
+    };
+    Html::from_maud(html! {
+        form method="post" action=(action.expect("run route").url) data-on:submit__prevent="@chatControl()" {
+            input type="hidden" name="csrf" value=(csrf);
+            input type="hidden" name="submission_key" value=(crate::session::token());
+            button type="submit" {(label)} small {(note)}
+        }
     })
 }
 
@@ -123,11 +154,10 @@ pub fn composer(action: &Action, draft: &Draft, error: Option<&str>) -> Html {
             @if !draft.agents.is_empty() {
                 fieldset {
                     legend { "Reply from" }
-                    label { input type="radio" name="agent_id" value="0" checked[!draft.agents.iter().any(|(id,_)|draft.agent_id.contains(id))]; "Humans only" }
                     @for (id,name) in &draft.agents {
-                        label { input type="radio" name="agent_id" value=(id) checked[draft.agent_id.contains(id)]; (name) }
+                        label { input type="checkbox" name="agent_id" value=(id) checked[draft.agent_id.contains(id)]; (name) }
                     }
-                    p { "The local agent receives your message and recent completed messages with speaker names." }
+                    p { "Leave both unchecked for humans only. Each selected agent receives your message and recent completed messages with speaker names." }
                 }
             }
             input type="hidden" name="submission_key" value=(&draft.submission_key);

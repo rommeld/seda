@@ -28,6 +28,8 @@ mod worker;
 route!(LIST, GET, "/rooms", {});
 route!(SHOW, GET, "/rooms/{room}", { room: i64 });
 route!(SEND, POST, "/rooms/{room}/messages", { room: i64 });
+route!(CANCEL, POST,"/rooms/{room}/runs/{run}/cancel",{room:i64,run:i64});
+route!(RETRY, POST,"/rooms/{room}/runs/{run}/retry",{room:i64,run:i64});
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
@@ -174,6 +176,18 @@ fn build_chat(repository: Repository, limits: seda::LiveLimits) -> Result<App> {
             writer.html(views::list(&links)).await
         }
     });
+    let cancel = rooms.clone();
+    builder.writer_route(&CANCEL, move |req, CancelParams { room, run }, writer| {
+        cancel
+            .clone()
+            .control(req, room, run, repository::Control::Cancel, writer)
+    });
+    let retry = rooms.clone();
+    builder.writer_route(&RETRY, move |req, RetryParams { room, run }, writer| {
+        retry
+            .clone()
+            .control(req, room, run, repository::Control::Retry, writer)
+    });
     let show = rooms.clone();
     builder.writer_route(&SHOW, move |req, ShowParams { room }, writer| {
         let rooms = show.clone();
@@ -213,6 +227,46 @@ fn build_chat(repository: Repository, limits: seda::LiveLimits) -> Result<App> {
 }
 
 impl Rooms {
+    async fn control(
+        self,
+        req: Request<hyper::body::Incoming>,
+        room: i64,
+        run: i64,
+        action: repository::Control,
+        writer: Writer,
+    ) -> Result<(), WriteError> {
+        #[derive(serde::Deserialize)]
+        struct Form {
+            csrf: String,
+            submission_key: String,
+        }
+        let headers = req.headers().clone();
+        let form: Form = input::form(req, input::FormLimits::default()).await?;
+        let session = self.sessions.require(&headers)?;
+        if session.csrf != form.csrf {
+            return Err(WriteError::Public(StatusCode::FORBIDDEN));
+        }
+        if form.submission_key.len() != 32
+            || !form.submission_key.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            return Err(WriteError::Public(StatusCode::BAD_REQUEST));
+        }
+        self.repository
+            .control(room, session.human, run, &form.submission_key, action)
+            .await?;
+        if headers.get("datastar-request").is_some_and(|v| v == "true") {
+            return writer.text(StatusCode::NO_CONTENT, String::new()).await;
+        }
+        writer
+            .see_other(
+                SHOW.href(&ShowParams { room })
+                    .map_err(internal)?
+                    .parse()
+                    .map_err(internal)?,
+            )
+            .await
+    }
+
     async fn send(
         self,
         req: Request<hyper::body::Incoming>,

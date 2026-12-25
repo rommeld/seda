@@ -1,5 +1,6 @@
 use crate::command::{ACTION, SendMessage};
 use crate::telemetry::{Notice, Timer};
+use crate::worker::{Job, Slots};
 use seda::relay::{Limits, Policy, Relay, Subscription};
 use sqlx::{
     SqliteConnection, SqlitePool,
@@ -7,6 +8,8 @@ use sqlx::{
 };
 use std::path::Path;
 use std::time::Instant;
+mod controls;
+pub use controls::Control;
 
 fn subject(room: i64) -> String {
     format!("room.{room}.timeline")
@@ -14,7 +17,8 @@ fn subject(room: i64) -> String {
 
 #[derive(Clone)]
 pub struct Repository {
-    pub wake: tokio::sync::watch::Sender<Option<(i64, i64, Notice)>>,
+    pub wake: tokio::sync::watch::Sender<Option<()>>,
+    pub slots: std::sync::Arc<Slots>,
     #[cfg(feature = "browser-tests")]
     pub fake: std::sync::Arc<crate::provider::Fake>,
     pub(crate) pool: SqlitePool,
@@ -74,6 +78,10 @@ struct Receipt {
 
 #[derive(sqlx::FromRow)]
 pub struct Message {
+    pub trigger_sequence: Option<i64>,
+    pub predecessor: Option<i64>,
+    pub owned: bool,
+    pub agent: Option<i64>,
     pub sequence: i64,
     pub author: String,
     pub body: String,
@@ -107,6 +115,7 @@ impl Repository {
         sqlx::migrate!().run(&pool).await?;
         Ok(Self {
             wake: tokio::sync::watch::channel(None).0,
+            slots: Default::default(),
             #[cfg(feature = "browser-tests")]
             fake: std::sync::Arc::new(crate::provider::Fake {
                 gated: true,
@@ -170,10 +179,13 @@ impl Repository {
             .fetch_one(&mut *tx)
             .await?;
         let mut messages = sqlx::query_as(
-            "SELECT sequence,author,body,CASE WHEN status='interrupted' THEN 'Interrupted' ELSE state END AS state
+            "SELECT sequence,author,body,t.agent,r.trigger_sequence,r.predecessor,
+             coalesce(r.human=? AND NOT EXISTS(SELECT 1 FROM runs s WHERE s.room=r.room AND s.predecessor=r.output),0) AS owned,
+             CASE WHEN failure='cancelled' THEN 'Cancelled' WHEN status='interrupted' THEN 'Interrupted' ELSE state END AS state
              FROM timeline t LEFT JOIN runs r ON r.room=t.room AND r.output=t.sequence
              WHERE t.room=? ORDER BY sequence DESC LIMIT 100",
         )
+        .bind(human)
         .bind(id)
         .fetch_all(&mut *tx)
         .await?;
@@ -276,8 +288,17 @@ impl Repository {
             return Ok(accepted);
         }
         if !cmd.targets().is_empty() {
-            self.wake
-                .send_replace(Some((cmd.room, accepted.sequence + 1, notice.clone())));
+            for offset in 1..count {
+                self.slots.enqueue(
+                    Job {
+                        room: cmd.room,
+                        output: accepted.sequence + offset,
+                    },
+                    notice.clone(),
+                    None,
+                );
+            }
+            self.wake.send_replace(Some(()));
         }
         self.publish(cmd.room, notice);
         Ok(accepted)
