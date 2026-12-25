@@ -5,7 +5,29 @@ Only development builds offer the local accounts. The server binds to loopback.
 Set `SEDA_CHAT_DB` to choose a SQLite file. The default is `chat.sqlite` in
 the working directory. Restarting clears sessions but preserves messages and receipts.
 
-The form accepts up to 4096 bytes of nonblank UTF-8 text. Agents are disabled.
+The form accepts up to 4096 bytes of nonblank UTF-8 text. It defaults to human-only chat.
+Room 42 also offers one local Assistant. Room 43 only shows example replies.
+
+## Verify a local reply
+
+1. Use one process per SQLite file. Set `SEDA_TELEMETRY=local` for aggregate timings.
+2. Leave `SEDA_CHAT_PROVIDER=fake` for offline use. For Ollama, start a local server with `llama3.2:1b` installed. Run `SEDA_CHAT_PROVIDER=ollama SEDA_TELEMETRY=local cargo run --locked -p seda-chat`. Set `SEDA_OLLAMA_ADDR` to change the loopback socket from `127.0.0.1:11434`.
+3. Open room 42 as Alice and Bob in separate browser profiles. Select **Assistant** and send a message as Alice. Check Bob's tab for the first text and the completed reply in the same row.
+4. Press Ctrl+C. Read `chat.agent.queue.duration` for wall-clock queue time. `chat.agent.first.duration` and `chat.agent.attempt.duration` use a monotonic clock. All three report seconds. Record the model tag and digest from `/api/tags`, host, Git revision, and telemetry mode. Exclude message text. Report missing samples as unavailable.
+
+To change the room model, update `agents.config` and increment `version` before sending. For example:
+
+```sql
+UPDATE agents SET version=version+1, enabled=1,
+	config='{"model":"llama3.2:1b","instructions":"Answer briefly."}'
+WHERE room=42 AND id=8;
+```
+
+The worker uses the saved settings and the newest completed messages through the trigger. It keeps at most 100 messages and budgets 6656 bytes including instructions and message overhead. The local cost limits are one active call, 16 queued turns, 8192 context tokens, 1024 generated tokens, 16 KiB of visible output, and 90 seconds per call. After a restart, queued turns resume. Running turns become interrupted without another call.
+
+For a two-viewer comparison, run `SEDA_TELEMETRY=local uv run pytest -s -k compare_turns` from `examples/chat`. Compare the printed browser times with the shutdown summaries in `test-results/*compare*/server.log`. Repeat with `SEDA_TEST_DELAY` set to `queue`, `provider`, or `delivery` to add 300 ms to that stage. For M09 repeat with two agents and check each reserved position independently.
+
+## Verify receipt identity
 The server identifies a send by room, account, and a 32-digit hexadecimal key.
 It compares the action separately from the SHA-256 payload digest. The digest
 input is the text byte count as a big-endian `u64`, the exact UTF-8 bytes,

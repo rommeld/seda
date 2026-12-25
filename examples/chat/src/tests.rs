@@ -667,7 +667,7 @@ async fn concurrent_native_submissions_and_profile_refresh() {
         first.headers["x-room-request-id"]
     );
     assert_ne!(first.field("csrf"), first.field("submission_key"));
-    assert!(!first.body.contains("agent_id"));
+    assert!(first.body.contains("agent_id"));
     assert!(!first.body.contains("name=\"author"));
     let form = first.form("hello&author=Bob&human=2");
     let (a, b) = tokio::join!(s.submit(&alice, &form), s.submit(&alice, &form));

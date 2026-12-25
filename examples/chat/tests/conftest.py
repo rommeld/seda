@@ -1,5 +1,6 @@
 import json
 import os
+import signal
 import subprocess
 from pathlib import Path
 from select import select
@@ -41,6 +42,7 @@ def chat_url(chat_binary, output_path, tmp_path, request):
     log_path.parent.mkdir(parents=True, exist_ok=True)
     env = {**os.environ, "SEDA_CHAT_PORT": "0", "SEDA_CHAT_DB": str(tmp_path / "chat.sqlite")}
     env.pop("SEDA_TEST_MISS_FIRST_TWO", None)
+    env["SEDA_CHAT_PROVIDER"] = "gated"
     if getattr(request, "param", None) == "miss-first-two":
         env["SEDA_TEST_MISS_FIRST_TWO"] = "1"
     with log_path.open("w") as log, subprocess.Popen(
@@ -60,7 +62,7 @@ def chat_url(chat_binary, output_path, tmp_path, request):
             yield line.removeprefix("Chat rooms: ").removesuffix("/rooms")
         finally:
             if server.poll() is None:
-                server.terminate()
+                server.send_signal(signal.SIGINT)
                 try:
                     server.wait(timeout=5)
                 except subprocess.TimeoutExpired:

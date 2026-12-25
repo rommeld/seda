@@ -37,7 +37,10 @@ impl<'a> SendMessage<'a> {
         }
         targets.sort_unstable();
         targets.dedup();
-        if targets.iter().any(|id| !enabled.contains(id)) {
+        if targets == [0] {
+            targets.clear();
+        }
+        if targets.len() > 1 || targets.iter().any(|id| !enabled.contains(id)) {
             return Err(Invalid::Draft("Agent unavailable."));
         }
         Ok(Self {
@@ -69,10 +72,11 @@ fn payload_and_command_identity_are_independent() {
     let a = "a".repeat(32);
     let b = "b".repeat(32);
     let command = |key, text, ids| SendMessage::validate(42, 1, key, text, ids, &[7, 2]).unwrap();
-    let first = command(&a, "hi", vec![7, 2, 7]);
-    let second = command(&b, "hi", vec![2, 7]);
+    assert!(SendMessage::validate(42, 1, &a, "hi", vec![7, 2], &[7, 2]).is_err());
+    let first = command(&a, "hi", vec![7, 7]);
+    let second = command(&b, "hi", vec![7]);
     assert_ne!(first.key, second.key);
     assert_eq!(first.digest(), second.digest());
-    assert_ne!(first.digest(), command(&a, "hi ", vec![2, 7]).digest());
+    assert_ne!(first.digest(), command(&a, "hi ", vec![7]).digest());
     assert_ne!(first.digest(), command(&a, "hi", vec![2]).digest());
 }

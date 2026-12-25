@@ -125,6 +125,10 @@ pub(super) async fn subscribe<B>(
                     tracing::info!(target:"seda.metrics",metric="chat.coalesced",count=(snapshot.revision-last-1) as u64);
                 }
                 let mut delivery=Delivery(false);
+                #[cfg(feature="browser-tests")]
+                if snapshot.messages.iter().any(|m|m.state=="Streaming" && !m.body.is_empty()) {
+                    crate::browser::delay("delivery").await;
+                }
                 stream
                     .encoded_event(&elements(
                         &views::timeline(&snapshot),

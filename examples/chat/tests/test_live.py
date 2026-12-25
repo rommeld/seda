@@ -12,6 +12,49 @@ from test_chat import login
 pytestmark = pytest.mark.live_chat
 
 
+@pytest.mark.parametrize("names", [("Alice", "Bob"), ("Bob", "Alice")])
+def test_agent_rejoin(new_context, names, tmp_path):
+    sender = new_context().new_page()
+    viewer = new_context().new_page()
+    open_room(sender, names[0])
+    open_room(viewer, names[1])
+    sender.get_by_label("Assistant").check()
+    sender.get_by_role("textbox").fill("question")
+    start = time.monotonic()
+    sender.get_by_role("button", name="Send").click()
+    row = "#message-42-3"
+    expect(viewer.locator(row)).to_contain_text("Streaming")
+    assert viewer.request.post("/agent/1").ok
+    partial = "Hello, <b data-init='test'>世界</b>"
+    for page in [viewer, sender]:
+        expect(page.locator(row + " p")).to_have_text(partial)
+        print("answer visible seconds", time.monotonic() - start)
+        expect(page.locator(row + " strong")).to_have_text("Assistant")
+        expect(page.locator(row + " b")).to_have_count(0)
+    sender.close()
+    viewer.get_by_role("textbox").fill("later")
+    viewer.get_by_role("button", name="Send").click()
+    expect(viewer.locator("#message-42-4")).to_contain_text("later")
+    expect(viewer.get_by_role("textbox")).to_have_value("")
+    viewer.get_by_role("textbox").fill("draft")
+    with closing(sqlite3.connect(tmp_path / "chat.sqlite")) as db:
+        assert db.execute("SELECT max(sequence) FROM run_inputs").fetchone() == (2,)
+    assert viewer.request.post("/agent/2").text() == "1"
+    expect(viewer.locator(row + " span")).to_have_text("Complete")
+    expect(viewer.get_by_role("textbox")).to_be_focused()
+    expect(viewer.get_by_role("textbox")).to_have_value("draft")
+    returning = new_context().new_page()
+    open_room(returning, names[0])
+    for page in [returning, viewer]:
+        expect(page.locator(row + " p")).to_have_text(partial + "!")
+        expect(page.locator("#timeline li")).to_have_count(4)
+    assert viewer.request.post("/agent/0").text() == "1"
+    eve = new_context().new_page()
+    login(eve, "Eve")
+    assert eve.goto("/rooms/42").status == 404
+    expect(eve.locator("body")).not_to_contain_text(partial)
+
+
 def open_room(page, name):
     login(page, name)
     page.get_by_role("link", name="Room 42").click()
@@ -31,6 +74,31 @@ def test_submit_to_visible(new_context):
     expect(bob.locator("#timeline").get_by_text(marker, exact=True)).to_be_visible(timeout=5000)
     print("submit-to-visible seconds", time.monotonic() - start)
     expect(bob.get_by_role("textbox")).to_have_value("unsent draft")
+
+
+@pytest.mark.parametrize("agent", [False, True], ids=["human", "agent"])
+def test_compare_turns(new_context, agent):
+    alice = new_context().new_page()
+    bob = new_context().new_page()
+    open_room(alice, "Alice")
+    open_room(bob, "Bob")
+    for index in range(3):
+        marker = uuid.uuid4().hex
+        alice.get_by_role("textbox").fill(marker)
+        if agent:
+            alice.get_by_label("Assistant").check()
+            assert alice.request.post("/agent/1").ok
+        start = time.monotonic()
+        alice.get_by_role("button", name="Send").click()
+        expect(bob.locator("#timeline").get_by_text(marker, exact=True)).to_be_visible()
+        print("human ms", (time.monotonic() - start) * 1000)
+        if agent:
+            row = bob.locator(f"#message-42-{3 + index * 2}")
+            expect(row.locator("p")).to_contain_text("Hello,")
+            print("answer ms", (time.monotonic() - start) * 1000)
+            assert alice.request.post("/agent/2").ok
+            expect(row.locator("span")).to_have_text("Complete")
+        expect(alice.get_by_role("textbox")).to_have_value("")
 
 
 def test_live_delivery_preserves_the_other_composer(new_context):

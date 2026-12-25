@@ -11,7 +11,29 @@ route!(ENTRY, GET, "/entry", {});
 route!(STREAM_FIXTURE, GET, "/stream-fixture", {});
 route!(RELEASE, POST, "/release", {});
 
-pub fn routes(builder: &mut AppBuilder) {
+pub async fn delay(stage: &str) {
+    if std::env::var("SEDA_TEST_DELAY").as_deref() == Ok(stage) {
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    }
+}
+
+pub fn routes(builder: &mut AppBuilder, fake: Arc<crate::provider::Fake>) {
+    route!(GATE, POST,"/agent/{step}",{step:i64});
+    builder.route(&GATE, move |_, params: GateParams| {
+        match params.step {
+            1 => fake.first.notify_one(),
+            2 => fake.finish.notify_one(),
+            _ => (),
+        }
+        let fake = fake.clone();
+        async move {
+            if params.step == 3 {
+                fake.persisted.notified().await;
+            }
+            let count = fake.calls.load(std::sync::atomic::Ordering::Relaxed);
+            Response::new(http_body_util::Full::new(Bytes::from(count.to_string())))
+        }
+    });
     builder.route(&ENTRY, |_, _| async {
         Response::builder()
             .status(StatusCode::SEE_OTHER)

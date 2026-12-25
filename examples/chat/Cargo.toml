@@ -12,6 +12,7 @@ otlp = ["dep:opentelemetry", "dep:opentelemetry_sdk", "dep:opentelemetry-otlp", 
 browser-tests = ["dep:futures-util", "tokio/sync"]
 
 [dependencies]
+reqwest = { version = "0.13", default-features = false, features = ["json"] }
 tracing.workspace = true
 tracing-appender = "0.2"
 tracing-subscriber = { version = "0.3", features = ["json"] }
