@@ -37,17 +37,46 @@ def chat_binary():
 
 
 @pytest.fixture
+def codex_endpoint():
+    script = Path(__file__).parent / "codex" / "turn.rs"
+    with subprocess.Popen(
+        ["cargo", "-Zscript", "run", "--quiet", "--manifest-path", str(script)],
+        stdout=subprocess.PIPE,
+        text=True,
+    ) as helper:
+        try:
+            if not select([helper.stdout], [], [], 300)[0]:
+                pytest.fail("Cupel helper startup timed out")
+            ready = helper.stdout.readline().split()
+            if len(ready) != 2:
+                pytest.fail("Cupel helper failed to start. Check the sibling cupel checkout.")
+            address, model = ready
+            yield address, model
+            assert helper.wait(timeout=5) == 0
+            print(helper.stdout.read().strip())
+        finally:
+            if helper.poll() is None:
+                helper.kill()
+
+
+@pytest.fixture
 def chat_url(chat_binary, output_path, tmp_path, request):
     log_path = Path(output_path) / "server.log"
     log_path.parent.mkdir(parents=True, exist_ok=True)
     env = {**os.environ, "SEDA_CHAT_PORT": "0", "SEDA_CHAT_DB": str(tmp_path / "chat.sqlite")}
     env.pop("SEDA_TEST_MISS_FIRST_TWO", None)
     env["SEDA_CHAT_PROVIDER"] = "gated"
-    smoke = getattr(request, "param", None) == "ollama"
+    provider = getattr(request, "param", None)
+    smoke = provider in ("ollama", "codex")
     if smoke:
-        env.update(SEDA_CHAT_PROVIDER="ollama", SEDA_OLLAMA_ADDR="127.0.0.1:11434", SEDA_TELEMETRY="local")
+        if "CI" in env or "GITHUB_ACTIONS" in env or env.get(f"SEDA_{provider.upper()}_SMOKE") != "1":
+            pytest.skip(f"{provider} requires local opt-in")
+        address = "127.0.0.1:11434"
+        if provider == "codex":
+            address, _ = request.getfixturevalue("codex_endpoint")
+        env.update(SEDA_CHAT_PROVIDER="ollama", SEDA_OLLAMA_ADDR=address, SEDA_TELEMETRY="local")
         env.pop("SEDA_TEST_DELAY", None)
-    if getattr(request, "param", None) == "miss-first-two":
+    if provider == "miss-first-two":
         env["SEDA_TEST_MISS_FIRST_TWO"] = "1"
     with log_path.open("w") as log, subprocess.Popen(
         [chat_binary],
@@ -78,6 +107,7 @@ def chat_url(chat_binary, output_path, tmp_path, request):
             sample = metrics.get(f"chat.agent.{stage}.duration kind={clock}")
             print(stage, "seconds", sample["sum"] if sample else "unavailable")
             assert sample and sample["n"] == 1
+        assert metrics["chat.agent.outcomes kind=completed"]["sum"] == 1
 
 
 @pytest.fixture

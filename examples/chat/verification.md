@@ -8,9 +8,18 @@ the working directory. Restarting clears sessions but preserves messages and rec
 The form accepts up to 4096 bytes of nonblank UTF-8 text. It defaults to human-only chat.
 Room 42 also offers one local Assistant. Room 43 only shows example replies.
 
-## Verify a local reply
+## Test one real reply
 
-For an automated two-browser smoke test, start Ollama on `127.0.0.1:11434` with `llama3.2:1b` installed. From `examples/chat`, run `SEDA_OLLAMA_SMOKE=1 uv run pytest -s -k test_ollama_turn`. The test uses a fresh database and prints model identity and timings. Normal test runs skip it.
+Run one of these commands from `examples/chat`. Both tests use a fresh database and two Chromium sessions. CI skips both, even if you set the flags.
+
+- **Ollama:** Start Ollama on `127.0.0.1:11434` with `llama3.2:1b` installed. Run `SEDA_OLLAMA_SMOKE=1 uv run --locked pytest --tracing off -s -k test_ollama_turn`.
+- **Codex:** Check out Cupel beside Seda and sign in with `/login openai-codex` in Cupel. Run `SEDA_CODEX_SMOKE=1 uv run --locked pytest --tracing off -s -k test_codex_turn` with Rust nightly.
+
+The [Codex helper](tests/codex/turn.rs) accepts one fixed test conversation on loopback. It sends that conversation to OpenAI using your Codex subscription, without tools or retries. Only the helper uses Cupel's login. Do not copy credentials into Seda or GitHub. This test checks chat delivery with Codex, not Ollama compatibility.
+
+Record the provider, requested model, available model identity, host, revision, telemetry mode, and four timings. Report missing values as unavailable. Do not share browser traces, cookies, or message text.
+
+## Verify a local reply manually
 
 1. Use one process per SQLite file. Set `SEDA_TELEMETRY=local` for aggregate timings.
 2. Leave `SEDA_CHAT_PROVIDER=fake` for offline use. For Ollama, start a local server with `llama3.2:1b` installed. Run `SEDA_CHAT_PROVIDER=ollama SEDA_TELEMETRY=local cargo run --locked -p seda-chat`. Set `SEDA_OLLAMA_ADDR` to change the loopback socket from `127.0.0.1:11434`.
