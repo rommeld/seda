@@ -45,10 +45,10 @@ def test_room_links_and_timeline(page: Page):
 
 def test_native_agent(page: Page):
     page.goto("/rooms/42")
-    page.get_by_label("Assistant").check()
+    page.get_by_label("Planner").check()
     page.get_by_role("textbox").fill("   ")
     page.get_by_role("button", name="Send").click()
-    expect(page.get_by_label("Assistant")).to_be_checked()
+    expect(page.get_by_label("Planner")).to_be_checked()
     page.get_by_role("textbox").fill("question")
     page.request.post("/agent/1")
     page.get_by_role("button", name="Send").click()

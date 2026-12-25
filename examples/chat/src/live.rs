@@ -131,7 +131,7 @@ pub(super) async fn subscribe<B>(
                 }
                 stream
                     .encoded_event(&elements(
-                        &views::timeline(&snapshot),
+                        &views::timeline(&snapshot,&session.csrf),
                         ElementPatchMode::Outer,
                     ))
                     .instrument(tracing::info_span!("chat.enqueue")).await?;

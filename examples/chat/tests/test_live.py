@@ -16,9 +16,10 @@ pytestmark = pytest.mark.live_chat
 
 
 @pytest.mark.parametrize("chat_url", ["ollama"], indirect=True)
-def test_ollama_turn(chat_url, new_context, tmp_path, playwright):
+@pytest.mark.parametrize("profile", ["Planner", "Critic"])
+def test_ollama_turn(chat_url, new_context, tmp_path, playwright, profile):
     with closing(sqlite3.connect(tmp_path / "chat.sqlite")) as db:
-        config = db.execute("SELECT config FROM agents WHERE room=42 AND id=8").fetchone()[0]
+        config = db.execute("SELECT config FROM agents WHERE room=42 AND label=? AND enabled=1", (profile,)).fetchone()[0]
     tag = json.loads(config)["model"]
     client = playwright.request.new_context()
     try:
@@ -28,30 +29,31 @@ def test_ollama_turn(chat_url, new_context, tmp_path, playwright):
     finally:
         client.dispose()
     assert digest, f"Install {tag} before running the smoke test"
-    print("Ollama", "127.0.0.1:11434", tag, digest)
-    verify_model_turn(new_context)
+    print("Ollama", "127.0.0.1:11434", profile, tag, digest)
+    verify_model_turn(new_context, profile)
 
 
 @pytest.mark.parametrize("chat_url", ["codex"], indirect=True)
-def test_codex_turn(chat_url, new_context, tmp_path, codex_endpoint):
+@pytest.mark.parametrize("profile", ["Planner", "Critic"])
+def test_codex_turn(chat_url, new_context, tmp_path, codex_endpoint, profile):
     _, model = codex_endpoint
     with closing(sqlite3.connect(tmp_path / "chat.sqlite")) as db, db:
         db.execute(
             "UPDATE agents SET version=version+1, config=json_set(config, '$.model', ?) "
-            "WHERE room=42 AND id=8", (model,)
+            "WHERE room=42 AND label=?", (model, profile)
         )
-    print("Cupel", "chatgpt.com", model)
-    verify_model_turn(new_context)
+    print("Cupel", "chatgpt.com", model, profile)
+    verify_model_turn(new_context, profile)
 
 
-def verify_model_turn(new_context):
+def verify_model_turn(new_context, profile):
     revision = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
     print(platform.system(), platform.machine(), revision, "telemetry=local")
     alice = new_context().new_page()
     bob = new_context().new_page()
     open_room(alice, "Alice")
     open_room(bob, "Bob")
-    alice.get_by_label("Assistant").check()
+    alice.get_by_label(profile).check()
     alice.get_by_role("textbox").fill("Name a planet in one short sentence.")
     start = time.monotonic()
     alice.get_by_role("button", name="Send").click()
@@ -60,7 +62,7 @@ def verify_model_turn(new_context):
     expect(row.locator("p")).not_to_have_text("")
     print("second browser visible seconds", time.monotonic() - start)
     expect(row.locator("span")).to_have_text("Complete", timeout=95000)
-    expect(row.locator("strong")).to_have_text("Assistant")
+    expect(row.locator("strong")).to_have_text(profile)
     expect(bob.locator("#timeline li")).to_have_count(3)
 
 
@@ -70,7 +72,7 @@ def test_agent_rejoin(new_context, names, tmp_path):
     viewer = new_context().new_page()
     open_room(sender, names[0])
     open_room(viewer, names[1])
-    sender.get_by_label("Assistant").check()
+    sender.get_by_label("Planner").check()
     sender.get_by_role("textbox").fill("question")
     start = time.monotonic()
     sender.get_by_role("button", name="Send").click()
@@ -81,7 +83,7 @@ def test_agent_rejoin(new_context, names, tmp_path):
     for page in [viewer, sender]:
         expect(page.locator(row + " p")).to_have_text(partial)
         print("answer visible seconds", time.monotonic() - start)
-        expect(page.locator(row + " strong")).to_have_text("Assistant")
+        expect(page.locator(row + " strong")).to_have_text("Planner")
         expect(page.locator(row + " b")).to_have_count(0)
     sender.close()
     viewer.get_by_role("textbox").fill("later")
@@ -138,7 +140,7 @@ def test_compare_turns(new_context, agent):
         marker = uuid.uuid4().hex
         alice.get_by_role("textbox").fill(marker)
         if agent:
-            alice.get_by_label("Assistant").check()
+            alice.get_by_label("Planner").check()
             assert alice.request.post("/agent/1").ok
         start = time.monotonic()
         alice.get_by_role("button", name="Send").click()

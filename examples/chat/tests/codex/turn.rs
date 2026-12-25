@@ -78,7 +78,10 @@ async fn turn(
         .await
         .map_err(|_| "invalid body")?;
     let request: Value = serde_json::from_slice(&body.to_bytes()).map_err(|_| "invalid JSON")?;
-    let instructions = "Answer the last speaker briefly.";
+    let instructions = match request["messages"][0]["content"].as_str() {
+        Some(text @ ("Plan the next steps briefly." | "Review the risks briefly.")) => text,
+        _ => return Err("unexpected profile"),
+    };
     let history = [
         "System: Welcome to room 42!",
         "Alice: Name a planet in one short sentence.",

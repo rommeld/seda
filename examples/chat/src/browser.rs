@@ -18,6 +18,31 @@ pub async fn delay(stage: &str) {
 }
 
 pub fn routes(builder: &mut AppBuilder, fake: Arc<crate::provider::Fake>) {
+    route!(ATTEMPT,POST,"/agent/{room}/{output}/{attempt}/{step}",{room:i64,output:i64,attempt:i64,step:i64});
+    let keyed = fake.clone();
+    builder.route(&ATTEMPT, move |_, params: AttemptParams| {
+        let control = keyed.control((params.room, params.output, params.attempt));
+        async move {
+            match params.step {
+                1 => control.first.notify_one(),
+                2 => control.finish.notify_one(),
+                3 => {
+                    *control.error.lock().expect("error") = Some(crate::provider::Failure::Remote);
+                    control.finish.notify_one();
+                }
+                4 => {
+                    let _ = tokio::time::timeout(
+                        std::time::Duration::from_secs(5),
+                        control.entered.notified(),
+                    )
+                    .await;
+                }
+                _ => (),
+            }
+            let count = control.inputs.lock().expect("inputs").len();
+            Response::new(http_body_util::Full::new(Bytes::from(count.to_string())))
+        }
+    });
     route!(GATE, POST,"/agent/{step}",{step:i64});
     builder.route(&GATE, move |_, params: GateParams| {
         match params.step {

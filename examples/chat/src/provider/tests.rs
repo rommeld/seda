@@ -11,6 +11,7 @@ async fn exchange(status: u16, body: &str) -> (Result<()>, String) {
         listener.local_addr().unwrap(),
     );
     let prompt = Prompt {
+        identity: (42, 3, 1),
         version: 1,
         model: "fixture".into(),
         instructions: "short".into(),

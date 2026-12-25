@@ -6,6 +6,19 @@ action({ name: 'chatLive', apply(ctx) {
     const { el, cleanups } = ctx
     const status = el.querySelector('#connection')
     const button = el.querySelector('#reconnect')
+    const timeline = el.querySelector('#timeline')
+    const announcements = el.querySelector('#announcements')
+    const completed = () => [...timeline.querySelectorAll('li')].filter(row =>
+        row.querySelector('small')?.textContent.includes('reply to') && row.querySelector('span').textContent === 'Complete')
+    let known = new Set(completed().map(row => row.id))
+    const observer = new MutationObserver(() => {
+        const rows = completed()
+        const fresh = rows.filter(row => !known.has(row.id))
+        known = new Set(rows.map(row => row.id))
+        if (fresh.length) announcements.textContent = fresh.map(row =>
+            `${row.querySelector('strong').textContent} completed ${row.querySelector('small').textContent}`).join('. ')
+    })
+    observer.observe(timeline, { childList: true, subtree: true, characterData: true })
     let active
     let lost = false
     const accessLost = () => {
@@ -54,6 +67,7 @@ action({ name: 'chatLive', apply(ctx) {
     window.addEventListener('offline', offline)
     button.addEventListener('click', connect)
     cleanups.set('chatLive', () => {
+        observer.disconnect()
         document.removeEventListener(events, update)
         window.removeEventListener('offline', offline)
         button.removeEventListener('click', connect)
@@ -63,6 +77,28 @@ action({ name: 'chatLive', apply(ctx) {
 } })
 
 const pending = new WeakSet()
+
+action({ name: 'chatControl', async apply(ctx) {
+    const { el } = ctx
+    const action = el.action
+    if (pending.has(el)) return
+    pending.add(el)
+    try {
+        const response = await fetch(action, {
+            method: 'POST', headers: { 'datastar-request': 'true' },
+            body: new URLSearchParams(new FormData(el)),
+        })
+        if (!response.ok) throw new Error()
+        if (response.status === 200) {
+            const html = await response.text()
+            if (el.isConnected && el.action === action) el.closest('li').outerHTML = html
+        }
+    } catch {
+        document.querySelector('#announcements').textContent = 'Could not confirm the action. Refresh to check the reply.'
+    } finally {
+        pending.delete(el)
+    }
+} })
 
 action({ name: 'chatSend', async apply(ctx) {
     const { el, cleanups } = ctx
