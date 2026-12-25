@@ -3,6 +3,20 @@ use http::{Request, StatusCode};
 use seda::{AppBuilder, WriteError, route};
 use std::{future::poll_fn, task::Poll};
 
+pub(crate) fn test_metrics() -> impl Fn(&str) -> f64 {
+    let metrics = Metrics::default();
+    let guard = capture(metrics.clone());
+    move |name| {
+        let _keep = &guard;
+        metrics
+            .totals
+            .lock()
+            .unwrap()
+            .get(name)
+            .map_or(0.0, |summary| summary.sum)
+    }
+}
+
 fn capture(metrics: Metrics) -> tracing::subscriber::DefaultGuard {
     tracing::subscriber::set_default(
         tracing_subscriber::registry()
@@ -59,15 +73,22 @@ async fn sibling_trace_links_and_unsampled_counts() {
         let planner = fake.control((42, 3, 1));
         let critic = fake.control((42, 4, 1));
         *critic.error.lock().unwrap() = Some(Failure::Remote);
-        critic.first.notify_one();
-        critic.finish.notify_one();
         repo.send(&SendMessage::validate(42, 1, KEY, "private draft", vec![8, 9]).unwrap())
+            .await
+            .unwrap();
+        sqlx::query("UPDATE runs SET enqueued_ms=enqueued_ms-30000 WHERE output=3")
+            .execute(&repo.pool)
             .await
             .unwrap();
         let (stop, rx) = tokio::sync::watch::channel(false);
         let task = tokio::spawn(worker::run(repo.clone(), Provider::Fake(fake), rx));
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            planner.entered.notified().await;
+            tokio::join!(planner.entered.notified(), critic.entered.notified());
+            tokio::time::pause();
+            tokio::time::advance(std::time::Duration::from_secs(1)).await;
+            tokio::time::resume();
+            critic.first.notify_one();
+            critic.finish.notify_one();
             repo.control(42, 1, 3, &"a".repeat(32), Control::Cancel)
                 .await
                 .unwrap();
@@ -103,6 +124,35 @@ async fn sibling_trace_links_and_unsampled_counts() {
             .filter(|s| s.name == "chat.agent.attempt")
             .collect();
         assert_eq!(attempts.len(), 3);
+        let queue_ms = |span: &SpanData| {
+            span.attributes
+                .iter()
+                .find(|kv| kv.key.as_str() == "queue_ms")
+                .unwrap()
+                .value
+                .to_string()
+                .parse::<i64>()
+                .unwrap()
+        };
+        let (delayed, others): (Vec<&SpanData>, Vec<&SpanData>) =
+            attempts.iter().copied().partition(|s| queue_ms(s) >= 30000);
+        assert_eq!(delayed.len(), 1);
+        assert!(
+            !delayed[0]
+                .attributes
+                .iter()
+                .any(|kv| kv.key.as_str() == "first_ms")
+        );
+        assert!(
+            others
+                .iter()
+                .all(|s| s.attributes.iter().any(|kv| kv.key.as_str() == "first_ms"))
+        );
+        let total: i64 = attempts.iter().map(|s| queue_ms(s)).sum();
+        assert_eq!(
+            total,
+            (totals["chat.agent.queue.duration kind=wall"].sum * 1000.).round() as i64
+        );
         for attempt in &attempts[..2] {
             assert_eq!(attempt.links.len(), 1);
             assert_eq!(attempt.links[0].span_context, commands[0].span_context);
@@ -110,10 +160,16 @@ async fn sibling_trace_links_and_unsampled_counts() {
         let links = &attempts[2].links;
         assert_eq!(links.len(), 2);
         assert_eq!(links[0].span_context, commands[2].span_context);
+        let failed = attempts[..2]
+            .iter()
+            .find(|a| a.span_context == links[1].span_context)
+            .unwrap();
         assert!(
-            attempts[..2]
+            failed
+                .attributes
                 .iter()
-                .any(|a| a.span_context == links[1].span_context)
+                .any(|kv| kv.key.as_str() == "first_ms"
+                    && matches!(kv.value,opentelemetry::Value::F64(ms) if ms>=1000.))
         );
         assert!(!format!("{spans:?}").contains("private draft"));
     }

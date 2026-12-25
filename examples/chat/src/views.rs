@@ -89,19 +89,7 @@ pub fn timeline(room: &Room, csrf: &str) -> Html {
     let mut remaining = seda::LiveLimits::PATCH_BYTES - WRAPPER_AND_HEADER_BYTES;
     let mut rows = Vec::new();
     for message in room.messages.iter().rev() {
-        let row = Html::from_maud(html! {
-            li id=(format!("message-{}-{}", room.id, message.sequence)) {
-                (message_content(&message.author, &message.body))
-                small {
-                    @if message.agent.is_some() {"Agent"} @else {"Human"}
-                    @if let Some(question)=message.trigger_sequence {" · reply to #" (question)}
-                    @if let Some(previous)=message.predecessor {" · retry of #" (previous)}
-                    " · #" (message.sequence) " "
-                }
-                span { (&message.state) }
-                @if message.owned { (controls(room.id,message.sequence,&message.state,csrf)) }
-            }
-        });
+        let row = message_row(room.id, message, csrf);
         let charge = row.as_str().len()
             + row.as_str().matches(['\r', '\n']).count() * "data: elements ".len();
         let Some(left) = remaining.checked_sub(charge) else {
@@ -112,6 +100,22 @@ pub fn timeline(room: &Room, csrf: &str) -> Html {
     }
     Html::from_maud(html! {
         ol id="timeline" aria-label="Messages" style="max-height: 24rem; overflow: auto" { @for row in rows.iter().rev() {(row)} }
+    })
+}
+
+pub fn message_row(room: i64, message: &crate::repository::Message, csrf: &str) -> Html {
+    Html::from_maud(html! {
+        li id=(format!("message-{}-{}", room, message.sequence)) {
+            (message_content(&message.author, &message.body))
+            small {
+                @if message.agent.is_some() {"Agent"} @else {"Human"}
+                @if let Some(question)=message.trigger_sequence {" · reply to #" (question)}
+                @if let Some(previous)=message.predecessor {" · retry of #" (previous)}
+                " · #" (message.sequence) " "
+            }
+            span { (&message.state) }
+            @if message.owned { (controls(room,message.sequence,&message.state,csrf)) }
+        }
     })
 }
 

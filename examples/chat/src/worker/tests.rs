@@ -8,6 +8,47 @@ use crate::{
 use std::sync::{Arc, atomic::Ordering};
 
 #[tokio::test]
+async fn retry_rejects_unusable_frozen_instructions_after_profile_repair() {
+    for instructions in [
+        serde_json::json!(format!("{}x", "é".repeat(512))),
+        serde_json::json!(42),
+    ] {
+        let (_file, repo) = database().await;
+        sqlx::query("UPDATE agents SET config=? WHERE id=8")
+            .bind(serde_json::json!({"model":"test","instructions":instructions}).to_string())
+            .execute(&repo.pool)
+            .await
+            .unwrap();
+        enqueue(&repo, KEY).await;
+        let fake = Arc::new(Fake::default());
+        let (stop, rx) = watch::channel(false);
+        let task = tokio::spawn(run(repo.clone(), Provider::Fake(fake.clone()), rx));
+        wait(&repo, 3, "Failed").await;
+        let before = crate::storage_tests::state(&repo).await;
+        let wake = repo.wake.subscribe();
+        for repaired in [false, true] {
+            if repaired {
+                sqlx::query(
+                    "UPDATE agents SET version=2,config=json_object('model','test') WHERE id=8",
+                )
+                .execute(&repo.pool)
+                .await
+                .unwrap();
+            }
+            assert!(matches!(
+                repo.control(42, 1, 3, &"a".repeat(32), Retry).await,
+                Err(crate::Error::Agent)
+            ));
+            assert_eq!(crate::storage_tests::state(&repo).await, before);
+            assert!(!wake.has_changed().unwrap());
+        }
+        stop.send_replace(true);
+        task.await.unwrap().unwrap();
+        assert_eq!(fake.calls.load(Ordering::Relaxed), 0);
+    }
+}
+
+#[tokio::test]
 async fn siblings_replay_rollback_and_retry() {
     let (_file, repo) = database().await;
     let cmd = SendMessage::validate(42, 1, KEY, "ask", vec![9, 8, 9]).unwrap();
@@ -67,18 +108,18 @@ async fn siblings_replay_rollback_and_retry() {
             (r.version, r.history, r.instructions),
             (c.version, c.history, c.instructions)
         );
-        assert!(
-            !repo
-                .transition(
-                    Job {
-                        room: 42,
-                        output: 4
-                    },
-                    Change::Partial("late")
-                )
-                .await
-                .unwrap()
-        );
+        assert!(matches!(
+            repo.transition(
+                Job {
+                    room: 42,
+                    output: 4
+                },
+                Change::Partial("late")
+            )
+            .await
+            .unwrap(),
+            Transition::Lost
+        ));
         retry.first.notify_one();
         retry.finish.notify_one();
         planner.finish.notify_one();
@@ -156,12 +197,12 @@ async fn skip_saturated_rooms_and_cancel_one_attempt() {
             accepted
         );
         assert_eq!(wait(&repo, 3, "Cancelled").await, partial);
-        assert!(
-            !repo
-                .transition(JOB, Change::Finish(Some("late"), None))
+        assert!(matches!(
+            repo.transition(JOB, Change::Finish(Some("late"), None))
                 .await
-                .unwrap()
-        );
+                .unwrap(),
+            Transition::Lost
+        ));
         d.entered.notified().await;
         b.first.notify_one();
         b.finish.notify_one();
@@ -276,7 +317,10 @@ async fn restart_claim_and_frozen_history() {
         repo.transition(JOB, Change::Claim(&rx)),
         repo.transition(JOB, Change::Claim(&rx))
     );
-    assert_ne!(a.unwrap(), b.unwrap());
+    assert_ne!(
+        matches!(a.unwrap(), Transition::Claimed(..)),
+        matches!(b.unwrap(), Transition::Claimed(..))
+    );
     repo.transition(JOB, Change::Partial("saved"))
         .await
         .unwrap();
@@ -295,7 +339,10 @@ async fn restart_claim_and_frozen_history() {
     let repo = Repository::open(file.path()).await.unwrap();
     repo.recover().await.unwrap();
     assert_eq!(wait(&repo, 3, "Interrupted").await, "saved");
-    assert!(!repo.transition(JOB, Change::Partial("late")).await.unwrap());
+    assert!(matches!(
+        repo.transition(JOB, Change::Partial("late")).await.unwrap(),
+        Transition::Lost
+    ));
     let (stop, rx) = watch::channel(false);
     let fake = Arc::new(Fake::default());
     let task = tokio::spawn(run(repo.clone(), Provider::Fake(fake.clone()), rx));

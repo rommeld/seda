@@ -80,6 +80,38 @@ def test_room_42(new_context, tmp_path, follow):
 
 
 @pytest.mark.live_chat
+def test_stale_cancel_refreshes_completed_reply_without_live_delivery(new_context, tmp_path):
+    alice = new_context().new_page()
+    open_room(alice, "Alice")
+    gate(alice, 3, 1)
+    ask(alice, 1)
+    expect(alice.locator("#message-42-3 p")).to_contain_text("partial")
+
+    def pause_live(session, event):
+        return urlsplit(event["request"]["url"]).path.endswith("/live")
+
+    stale = new_context(pause_live).new_page()
+    login(stale, "Alice")
+    stale.goto("/rooms/42")
+    expect(stale.locator("#connection")).to_have_text("Connecting")
+    row = stale.locator("#message-42-3")
+    form = row.locator("form").evaluate("el => Object.fromEntries(new FormData(el))")
+    gate(alice, 3, 2)
+    expect(alice.locator("#message-42-3 span")).to_have_text("Complete")
+    expect(row.locator("span")).to_have_text("Streaming")
+    with closing(sqlite3.connect(tmp_path / "chat.sqlite")) as db:
+        query = "SELECT revision FROM rooms WHERE id=42"
+        revision = db.execute(query).fetchone()
+        row.get_by_role("button", name="Cancel").click()
+        expect(row.locator("span")).to_have_text("Complete")
+        expect(row.locator("p")).to_have_text("@Planner <b>partial</b>!")
+        expect(row.locator("button")).to_have_count(0)
+        replay = stale.request.post("/rooms/42/runs/3/cancel", form=form, headers={"datastar-request": "true"})
+        assert replay.status == 200 and "<span>Complete</span>" in replay.text()
+        assert db.execute(query).fetchone() == revision
+
+
+@pytest.mark.live_chat
 def test_control_siblings(new_context):
     alice = new_context().new_page()
     bob = new_context().new_page()

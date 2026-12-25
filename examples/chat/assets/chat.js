@@ -80,14 +80,19 @@ const pending = new WeakSet()
 
 action({ name: 'chatControl', async apply(ctx) {
     const { el } = ctx
+    const action = el.action
     if (pending.has(el)) return
     pending.add(el)
     try {
-        const response = await fetch(el.action, {
+        const response = await fetch(action, {
             method: 'POST', headers: { 'datastar-request': 'true' },
             body: new URLSearchParams(new FormData(el)),
         })
         if (!response.ok) throw new Error()
+        if (response.status === 200) {
+            const html = await response.text()
+            if (el.isConnected && el.action === action) el.closest('li').outerHTML = html
+        }
     } catch {
         document.querySelector('#announcements').textContent = 'Could not confirm the action. Refresh to check the reply.'
     } finally {

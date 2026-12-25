@@ -255,6 +255,12 @@ impl Rooms {
             .control(room, session.human, run, &form.submission_key, action)
             .await?;
         if headers.get("datastar-request").is_some_and(|v| v == "true") {
+            if action == repository::Control::Cancel {
+                let reply = self.repository.reply(room, session.human, run).await?;
+                return writer
+                    .html(views::message_row(room, &reply, &session.csrf))
+                    .await;
+            }
             return writer.text(StatusCode::NO_CONTENT, String::new()).await;
         }
         writer

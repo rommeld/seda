@@ -93,12 +93,18 @@ impl Repository {
 }
 
 async fn retry(db: &mut SqliteConnection, job: Job) -> Result<Accepted, Error> {
+    let (version, config): (i64, String) =
+        sqlx::query_as("SELECT version,config FROM runs WHERE room=? AND output=?")
+            .bind(job.room)
+            .bind(job.output)
+            .fetch_one(&mut *db)
+            .await?;
+    crate::worker::Settings::parse(version, &config).map_err(|_| Error::Agent)?;
     let accepted:Accepted=sqlx::query_as("UPDATE rooms SET next_sequence=next_sequence+1,revision=revision+1 WHERE id=? RETURNING next_sequence-1 AS sequence,revision")
         .bind(job.room).fetch_one(&mut *db).await?;
     let added=sqlx::query("INSERT INTO messages(room,sequence,agent,body,state)
         SELECT r.room,?,r.agent,'','Queued' FROM runs r JOIN agents a ON a.room=r.room AND a.id=r.agent
-        WHERE r.room=? AND r.output=? AND a.enabled=1 AND r.version>0
-        AND CASE WHEN json_valid(r.config) THEN json_type(r.config,'$.model')='text' AND length(json_extract(r.config,'$.model'))>0 ELSE 0 END
+        WHERE r.room=? AND r.output=? AND a.enabled=1
         AND EXISTS(SELECT 1 FROM run_inputs i WHERE i.room=r.room AND i.output=r.output AND i.sequence=r.trigger_sequence)
         AND NOT EXISTS(SELECT 1 FROM runs s WHERE s.room=r.room AND s.predecessor=r.output)
         AND (SELECT count(*) FROM runs WHERE status='queued')<16")

@@ -171,6 +171,24 @@ impl Repository {
 
     #[tracing::instrument(name = "chat.snapshot", skip_all, fields(kind))]
     pub async fn snapshot(&self, id: i64, human: i64, kind: &'static str) -> Result<Room, Error> {
+        self.read_room(id, human, kind, None).await
+    }
+
+    pub async fn reply(&self, room: i64, human: i64, output: i64) -> Result<Message, Error> {
+        self.read_room(room, human, "reply", Some(output))
+            .await?
+            .messages
+            .pop()
+            .ok_or(Error::Denied)
+    }
+
+    async fn read_room(
+        &self,
+        id: i64,
+        human: i64,
+        kind: &'static str,
+        output: Option<i64>,
+    ) -> Result<Room, Error> {
         let _timer = Timer::new("chat.snapshot.duration", kind);
         let mut tx = self.pool.begin().await?;
         member(&mut tx, id, human).await?;
@@ -183,10 +201,12 @@ impl Repository {
              coalesce(r.human=? AND NOT EXISTS(SELECT 1 FROM runs s WHERE s.room=r.room AND s.predecessor=r.output),0) AS owned,
              CASE WHEN failure='cancelled' THEN 'Cancelled' WHEN status='interrupted' THEN 'Interrupted' ELSE state END AS state
              FROM timeline t LEFT JOIN runs r ON r.room=t.room AND r.output=t.sequence
-             WHERE t.room=? ORDER BY sequence DESC LIMIT 100",
+             WHERE t.room=? AND sequence BETWEEN ? AND ? ORDER BY sequence DESC LIMIT 100",
         )
         .bind(human)
         .bind(id)
+        .bind(output.unwrap_or(1))
+        .bind(output.unwrap_or(i64::MAX))
         .fetch_all(&mut *tx)
         .await?;
         tx.commit().await?;

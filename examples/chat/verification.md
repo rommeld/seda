@@ -13,7 +13,7 @@ Retry a failed or interrupted reply to reuse its original settings and history. 
 
 ## Test real replies
 
-Run one of these commands from `examples/chat`. Both tests use a fresh database and two Chromium sessions. CI skips both, even if you set the flags.
+Run one of these commands from `examples/chat`. Each runs Planner and Critic separately with a fresh database and two Chromium sessions per profile. CI skips both providers, even if you set the flags.
 
 - **Ollama:** Start Ollama on `127.0.0.1:11434` with `llama3.2:1b` installed. Run `SEDA_OLLAMA_SMOKE=1 uv run --locked pytest --tracing off -s -k test_ollama_turn`.
 - **Codex:** Check out Cupel beside Seda and sign in with `/login openai-codex` in Cupel. Run `SEDA_CODEX_SMOKE=1 uv run --locked pytest --tracing off -s -k test_codex_turn` with Rust nightly.

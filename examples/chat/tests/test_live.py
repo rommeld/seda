@@ -16,9 +16,10 @@ pytestmark = pytest.mark.live_chat
 
 
 @pytest.mark.parametrize("chat_url", ["ollama"], indirect=True)
-def test_ollama_turn(chat_url, new_context, tmp_path, playwright):
+@pytest.mark.parametrize("profile", ["Planner", "Critic"])
+def test_ollama_turn(chat_url, new_context, tmp_path, playwright, profile):
     with closing(sqlite3.connect(tmp_path / "chat.sqlite")) as db:
-        config = db.execute("SELECT config FROM agents WHERE room=42 AND id=8").fetchone()[0]
+        config = db.execute("SELECT config FROM agents WHERE room=42 AND label=? AND enabled=1", (profile,)).fetchone()[0]
     tag = json.loads(config)["model"]
     client = playwright.request.new_context()
     try:
@@ -28,8 +29,8 @@ def test_ollama_turn(chat_url, new_context, tmp_path, playwright):
     finally:
         client.dispose()
     assert digest, f"Install {tag} before running the smoke test"
-    print("Ollama", "127.0.0.1:11434", tag, digest)
-    verify_model_turn(new_context)
+    print("Ollama", "127.0.0.1:11434", profile, tag, digest)
+    verify_model_turn(new_context, profile)
 
 
 @pytest.mark.parametrize("chat_url", ["codex"], indirect=True)
@@ -45,7 +46,7 @@ def test_codex_turn(chat_url, new_context, tmp_path, codex_endpoint, profile):
     verify_model_turn(new_context, profile)
 
 
-def verify_model_turn(new_context, profile="Planner"):
+def verify_model_turn(new_context, profile):
     revision = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
     print(platform.system(), platform.machine(), revision, "telemetry=local")
     alice = new_context().new_page()

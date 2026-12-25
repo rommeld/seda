@@ -236,6 +236,7 @@ impl EventStream {
 
 #[tokio::test]
 async fn unpolled_body_does_not_hold_a_transaction_or_block_a_healthy_viewer() {
+    let metrics = crate::telemetry::tests::test_metrics();
     use crate::{Rooms, live, session::Sessions};
     use http_body_util::BodyExt;
     use std::sync::Arc;
@@ -301,6 +302,7 @@ async fn unpolled_body_does_not_hold_a_transaction_or_block_a_healthy_viewer() {
         }
         assert_eq!(limits.stats().slow_sends, 1);
         assert_eq!(limits.stats().active_streams, 2);
+        assert!(metrics("seda.writer.wait.duration kind=bytes") > 0.0);
         assert_eq!(limits.stats().active_producers, 1);
         drop((stalled, healthy));
         while repo.subscribers(42) != 0 {
