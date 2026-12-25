@@ -43,6 +43,22 @@ def test_room_links_and_timeline(page: Page):
         expect(timeline.get_by_text(state, exact=True)).to_be_visible()
 
 
+def test_native_agent(page: Page):
+    page.goto("/rooms/42")
+    page.get_by_label("Assistant").check()
+    page.get_by_role("textbox").fill("   ")
+    page.get_by_role("button", name="Send").click()
+    expect(page.get_by_label("Assistant")).to_be_checked()
+    page.get_by_role("textbox").fill("question")
+    page.request.post("/agent/1")
+    page.get_by_role("button", name="Send").click()
+    expect(page).to_have_url("/rooms/42")
+    assert page.request.post("/agent/3", timeout=5000).text() == "1"
+    page.reload()
+    expect(page.locator("#message-42-3")).to_contain_text("Hello,")
+    page.request.post("/agent/2")
+
+
 def test_native_send_and_manual_refresh(page: Page, new_context):
     bob = new_context().new_page()
     login(bob, "Bob")
@@ -113,7 +129,8 @@ def test_whitespace_validation_preserves_draft(page: Page):
     for room in (42, 43):
         page.goto(f"/rooms/{room}")
         expect(field).to_have_value("")
-        expect(form.locator('[name="agent_id"], [name="author"]')).to_have_count(0)
+        expect(form.locator('[name="author"]')).to_have_count(0)
+        expect(form.locator('[name="agent_id"]')).to_have_count(2 if room == 42 else 0)
 
 
 def open_live_timeline(page: Page):

@@ -11,6 +11,8 @@ pub struct Draft {
     pub csrf: String,
     #[serde(default)]
     pub agent_id: Vec<i64>,
+    #[serde(skip)]
+    pub agents: Vec<(i64, String)>,
 }
 
 #[cfg(any(debug_assertions, test))]
@@ -118,6 +120,16 @@ pub fn composer(action: &Action, draft: &Draft, error: Option<&str>) -> Html {
                 ("\n") (&draft.message)
             }
             @if let Some(error) = error { p id="message-error" { (error) } }
+            @if !draft.agents.is_empty() {
+                fieldset {
+                    legend { "Reply from" }
+                    label { input type="radio" name="agent_id" value="0" checked[!draft.agents.iter().any(|(id,_)|draft.agent_id.contains(id))]; "Humans only" }
+                    @for (id,name) in &draft.agents {
+                        label { input type="radio" name="agent_id" value=(id) checked[draft.agent_id.contains(id)]; (name) }
+                    }
+                    p { "The local agent receives your message and recent completed messages with speaker names." }
+                }
+            }
             input type="hidden" name="submission_key" value=(&draft.submission_key);
             input type="hidden" name="csrf" value=(&draft.csrf);
             p role="status" data-send-status {}

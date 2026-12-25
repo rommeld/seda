@@ -285,7 +285,7 @@ async fn unpolled_body_does_not_hold_a_transaction_or_block_a_healthy_viewer() {
         for i in 1..=8 {
             let key = format!("{i:032x}");
             let text = format!("marker-{i}:{}", "x".repeat(4000));
-            let cmd = crate::SendMessage::validate(42, 1, &key, &text, vec![], &[]).unwrap();
+            let cmd = crate::SendMessage::validate(42, 1, &key, &text, vec![]).unwrap();
             repo.send(&cmd).await.unwrap();
             let event = read().await;
             assert_eq!(event.matches(&text).count(), 1);
@@ -427,7 +427,7 @@ async fn a_stalled_socket_expires_without_stalling_another_viewer() {
         for i in 1..=64 {
             let key = format!("{i:032x}");
             let text = format!("update-{i}:{}", "x".repeat(4000));
-            let cmd = crate::SendMessage::validate(42, 1, &key, &text, vec![], &[]).unwrap();
+            let cmd = crate::SendMessage::validate(42, 1, &key, &text, vec![]).unwrap();
             repo.send(&cmd).await.unwrap();
             let event = healthy.next().await.unwrap();
             assert!(event.contains(&text));
@@ -667,7 +667,7 @@ async fn concurrent_native_submissions_and_profile_refresh() {
         first.headers["x-room-request-id"]
     );
     assert_ne!(first.field("csrf"), first.field("submission_key"));
-    assert!(!first.body.contains("agent_id"));
+    assert!(first.body.contains("agent_id"));
     assert!(!first.body.contains("name=\"author"));
     let form = first.form("hello&author=Bob&human=2");
     let (a, b) = tokio::join!(s.submit(&alice, &form), s.submit(&alice, &form));
@@ -705,6 +705,127 @@ async fn concurrent_native_submissions_and_profile_refresh() {
     assert_eq!(s.submit(&alice, &form).await.status, 404);
     assert_eq!(s.room(&alice).await.status, 404);
     s.close().await;
+}
+
+#[tokio::test]
+async fn output_limit_without_viewers_preserves_partial_and_releases_capacity() {
+    use crate::provider::{Fake, Provider};
+    use std::sync::{Arc, atomic::Ordering};
+    timeout(LIMIT, async {
+        let (_file, repo) = database().await;
+        let limits = seda::LiveLimits::default();
+        let server = Server::with_limits(repo.clone(), limits.clone()).await;
+        let alice = server.login(1).await;
+        let mut viewer = EventStream::open(&server, &alice).await;
+        assert!(viewer.next().await.unwrap().contains("Welcome"));
+        assert!(viewer.next().await.unwrap().contains("chatCurrent"));
+        let fake = Arc::new(Fake {
+            gated: true,
+            overflow_once: true.into(),
+            ..Default::default()
+        });
+        let (stop, rx) = tokio::sync::watch::channel(false);
+        let worker = tokio::spawn(crate::worker::run(
+            repo.clone(),
+            Provider::Fake(fake.clone()),
+            rx,
+        ));
+        repo.idle.notified().await;
+        let form = server.room(&alice).await.form("first");
+        server
+            .submit(&alice, &format!("{form}&agent_id=8"))
+            .await
+            .redirect();
+        fake.started.notified().await;
+        fake.first.notify_one();
+        while !viewer.next().await.unwrap().contains("Hello,") {}
+        drop(viewer);
+        while repo.subscribers(42) != 0 || limits.stats().active_streams != 0 {
+            tokio::task::yield_now().await;
+        }
+        let partial = repo.room(42, 1).await.unwrap().messages.pop().unwrap();
+        assert_eq!(partial.state, "Streaming");
+        assert!(!partial.body.is_empty());
+        fake.finish.notify_one();
+        repo.idle.notified().await;
+        let room = repo.room(42, 1).await.unwrap();
+        assert_eq!(room.revision, 4);
+        assert_eq!(room.messages[2].body, partial.body);
+        assert_eq!(room.messages[2].state, "Failed");
+        let outcomes: Vec<String> = sqlx::query_scalar(
+            "SELECT failure FROM runs WHERE status='failed' AND ended_ms IS NOT NULL",
+        )
+        .fetch_all(&repo.pool)
+        .await
+        .unwrap();
+        assert_eq!(outcomes, ["limit"]);
+        let form = server.room(&alice).await.form("second");
+        server
+            .submit(&alice, &format!("{form}&agent_id=8"))
+            .await
+            .redirect();
+        fake.started.notified().await;
+        fake.first.notify_one();
+        fake.finish.notify_one();
+        repo.idle.notified().await;
+        assert_eq!(
+            repo.room(42, 1).await.unwrap().messages[4].state,
+            "Complete"
+        );
+        assert_eq!(fake.calls.load(Ordering::Relaxed), 2);
+        stop.send_replace(true);
+        worker.await.unwrap().unwrap();
+        server.close().await;
+        assert_eq!(repo.changes.stats().subscriptions, 0);
+        let stats = limits.stats();
+        assert_eq!(
+            (
+                stats.active_streams,
+                stats.active_producers,
+                stats.frames,
+                stats.bytes
+            ),
+            (0, 0, 0, 0)
+        );
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn replay_survives_agent_disablement() {
+    let (_file, repo) = database().await;
+    let server = Server::start(repo.clone()).await;
+    let alice = server.login(1).await;
+    let body = server.room(&alice).await.form("hello");
+    let form = format!("{body}&agent_id=8");
+    server.submit(&alice, &form).await.redirect();
+    let wake = repo.wake.subscribe();
+    let mut changes = repo.subscribe(42);
+    sqlx::query("UPDATE agents SET enabled=0 WHERE room=42 AND id=8")
+        .execute(&repo.pool)
+        .await
+        .unwrap();
+    server.submit(&alice, &form).await.redirect();
+    assert_eq!(
+        server
+            .submit(&alice, &format!("{body}&agent_id=2"))
+            .await
+            .status,
+        409
+    );
+    let fresh = server.room(&alice).await.form("hello");
+    assert_eq!(
+        server
+            .submit(&alice, &format!("{fresh}&agent_id=8"))
+            .await
+            .status,
+        422
+    );
+    assert_eq!(state(&repo).await, (4, 1, 3, 1, 1, 2));
+    assert!(!wake.has_changed().unwrap());
+    assert!(changes.try_recv().is_none());
+    server.close().await;
 }
 
 #[tokio::test]

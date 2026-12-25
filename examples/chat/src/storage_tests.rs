@@ -27,7 +27,7 @@ pub async fn state(repo: &Repository) -> (i64, i64, i64, i64, i64, i64) {
 }
 
 fn send(room: i64, human: i64, key: &str) -> SendMessage<'_> {
-    SendMessage::validate(room, human, key, "hello", vec![], &[]).unwrap()
+    SendMessage::validate(room, human, key, "hello", vec![]).unwrap()
 }
 
 #[tokio::test]
@@ -49,7 +49,7 @@ async fn competing_writers_replay_before_allocation() {
         }
     );
     assert_eq!(state(&left).await, (3, 1, 2, 1, 0, 0));
-    let changed = SendMessage::validate(42, 1, KEY, "other", vec![], &[]).unwrap();
+    let changed = SendMessage::validate(42, 1, KEY, "other", vec![]).unwrap();
     assert!(matches!(right.send(&changed).await, Err(Error::Conflict)));
     sqlx::query("UPDATE receipts SET action='different'")
         .execute(&left.pool)
@@ -93,7 +93,7 @@ async fn rollback_and_frozen_agent_inputs_survive_reopen() {
         UPDATE rooms SET next_sequence=44 WHERE id=42;
         CREATE TRIGGER fail AFTER INSERT ON receipts BEGIN SELECT RAISE(ABORT,'rollback'); END;")
         .execute(&repo.pool).await.unwrap();
-    let cmd = SendMessage::validate(42, 2, KEY, "next", vec![2, 2], &[2]).unwrap();
+    let cmd = SendMessage::validate(42, 2, KEY, "next", vec![2, 2]).unwrap();
     assert!(matches!(repo.send(&cmd).await, Err(Error::Database(_))));
     repo.pool.close().await;
     let repo = Repository::open(file.path()).await.unwrap();
@@ -163,7 +163,7 @@ async fn sqlite_rejects_invalid_authors_triggers_and_attempts() {
         "INSERT INTO messages VALUES
         (43,10,1,NULL,'other','Complete'),(42,2,1,NULL,'trigger','Complete'),
         (42,3,NULL,2,'','Queued'),(42,4,NULL,2,'','Queued');
-        INSERT INTO runs VALUES(42,3,2,2,1,1,1,'{}');",
+        INSERT INTO runs(room,output,agent,trigger_sequence,human,attempt,version,config) VALUES(42,3,2,2,1,1,1,'{}');",
     )
     .execute(&repo.pool)
     .await
@@ -174,10 +174,10 @@ async fn sqlite_rejects_invalid_authors_triggers_and_attempts() {
         "INSERT INTO messages VALUES(42,2,2,NULL,'','Complete')",
         "UPDATE messages SET body='edit' WHERE room=42 AND sequence=2",
         "DELETE FROM messages WHERE room=42 AND sequence=1",
-        "INSERT INTO runs VALUES(42,4,2,10,1,1,1,'{}')",
-        "INSERT INTO runs VALUES(42,4,2,1,1,1,1,'{}')",
-        "INSERT INTO runs VALUES(42,3,2,2,1,2,1,'{}')",
-        "INSERT INTO runs VALUES(42,4,2,2,1,1,1,'{}')",
+        "INSERT INTO runs(room,output,agent,trigger_sequence,human,attempt,version,config) VALUES(42,4,2,10,1,1,1,'{}')",
+        "INSERT INTO runs(room,output,agent,trigger_sequence,human,attempt,version,config) VALUES(42,4,2,1,1,1,1,'{}')",
+        "INSERT INTO runs(room,output,agent,trigger_sequence,human,attempt,version,config) VALUES(42,3,2,2,1,2,1,'{}')",
+        "INSERT INTO runs(room,output,agent,trigger_sequence,human,attempt,version,config) VALUES(42,4,2,2,1,1,1,'{}')",
     ] {
         let error = sqlx::query(sql).execute(&repo.pool).await.unwrap_err();
         assert!(
@@ -193,7 +193,7 @@ async fn sqlite_rejects_invalid_authors_triggers_and_attempts() {
             "{sql}: {error}"
         );
     }
-    sqlx::query("INSERT INTO runs VALUES(42,4,2,2,1,2,1,'{}')")
+    sqlx::query("INSERT INTO runs(room,output,agent,trigger_sequence,human,attempt,version,config) VALUES(42,4,2,2,1,2,1,'{}')")
         .execute(&repo.pool)
         .await
         .unwrap();

@@ -13,6 +13,7 @@ use views::Draft;
 mod browser;
 mod command;
 mod live;
+mod provider;
 mod repository;
 mod request_id;
 mod session;
@@ -22,6 +23,7 @@ mod telemetry;
 #[cfg(test)]
 mod tests;
 mod views;
+mod worker;
 
 route!(LIST, GET, "/rooms", {});
 route!(SHOW, GET, "/rooms/{room}", { room: i64 });
@@ -43,15 +45,34 @@ async fn main() -> Result<()> {
     let address = listener.local_addr()?;
     let limits = seda::LiveLimits::default();
     let telemetry = telemetry::start(limits.clone(), repository.changes.clone())?;
-    let app = build_chat(repository, limits)?;
+    let app = build_chat(repository.clone(), limits)?;
+    let provider = provider::Provider::configured(&repository)?;
+    repository.recover().await?;
+    let (stop, shutdown) = tokio::sync::watch::channel(false);
+    let mut task = tokio::spawn(worker::run(repository, provider, shutdown));
     #[cfg(debug_assertions)]
     eprintln!("Local login: http://{address}/login");
     println!("Chat rooms: http://{address}/rooms");
     let mut interrupt = Ok(());
-    let result = seda::serve(listener, request_id::Layer.layer(app), async {
-        interrupt = tokio::signal::ctrl_c().await;
-    })
-    .await;
+    let result = {
+        let server = seda::serve(listener, request_id::Layer.layer(app), async {
+            interrupt = tokio::signal::ctrl_c().await;
+            stop.send_replace(true);
+        });
+        tokio::pin!(server);
+        tokio::select! {
+            result = &mut server => {
+                stop.send_replace(true);
+                tokio::time::timeout(std::time::Duration::from_secs(5),task).await???;
+                result
+            },
+            outcome = &mut task => {
+                outcome??;
+                if !*stop.borrow() { anyhow::bail!("worker stopped unexpectedly"); }
+                server.await
+            }
+        }
+    };
     if let Some(telemetry) = telemetry {
         telemetry.shutdown();
     }
@@ -127,7 +148,7 @@ fn build_chat(repository: Repository, limits: seda::LiveLimits) -> Result<App> {
     #[cfg(any(debug_assertions, test))]
     development(&mut builder, rooms.sessions.clone());
     #[cfg(feature = "browser-tests")]
-    browser::routes(&mut builder);
+    browser::routes(&mut builder, rooms.repository.fake.clone());
     live::register(&mut builder, rooms.clone(), limits);
     builder.scope(Prefix::new("/rooms")?, |req, next| async move {
         let id = req.extensions().get::<request_id::Id>().cloned();
@@ -161,6 +182,7 @@ fn build_chat(repository: Repository, limits: seda::LiveLimits) -> Result<App> {
             let timeline = rooms.repository.room(room, session.human).await?;
             let action = SEND.action(&SendParams { room }).map_err(internal)?;
             let draft = Draft {
+                agents: rooms.repository.agents(room).await?,
                 submission_key: session::token(),
                 csrf: session.csrf,
                 ..Default::default()
@@ -213,15 +235,23 @@ impl Rooms {
             return Err(WriteError::Public(StatusCode::FORBIDDEN));
         }
         let action = SEND.action(&params).map_err(internal)?;
-        let cmd = match SendMessage::validate(
+        draft.agents = self.repository.agents(room).await?;
+        let validation = SendMessage::validate(
             room,
             session.human,
             &draft.submission_key,
             &draft.message,
-            std::mem::take(&mut draft.agent_id),
-            &[],
-        ) {
-            Ok(cmd) => cmd,
+            draft.agent_id.clone(),
+        );
+        let result = match validation {
+            Ok(cmd) => match self.repository.send(&cmd).await {
+                Err(Error::Agent) => Err(Invalid::Draft("Agent unavailable.")),
+                accepted => Ok(accepted?),
+            },
+            Err(error) => Err(error),
+        };
+        match result {
+            Ok(_) => (),
             Err(Invalid::Key) => return Err(WriteError::Public(StatusCode::BAD_REQUEST)),
             Err(Invalid::TooLarge) => {
                 return Err(WriteError::Public(StatusCode::PAYLOAD_TOO_LARGE));
@@ -250,9 +280,9 @@ impl Rooms {
             .map_err(internal)?
             .parse()
             .map_err(internal)?;
-        self.repository.send(&cmd).await?;
         if datastar {
             let draft = Draft {
+                agents: draft.agents,
                 submission_key: session::token(),
                 csrf: session.csrf,
                 ..Default::default()

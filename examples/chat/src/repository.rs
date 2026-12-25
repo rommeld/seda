@@ -14,6 +14,9 @@ fn subject(room: i64) -> String {
 
 #[derive(Clone)]
 pub struct Repository {
+    pub wake: tokio::sync::watch::Sender<Option<(i64, i64, Notice)>>,
+    #[cfg(feature = "browser-tests")]
+    pub fake: std::sync::Arc<crate::provider::Fake>,
     pub(crate) pool: SqlitePool,
     pub(crate) changes: Relay<Notice>,
     pub(crate) inbox: Limits,
@@ -23,6 +26,10 @@ pub struct Repository {
     pub before_commit: Option<Gate>,
     #[cfg(test)]
     pub after_commit: Option<Gate>,
+    #[cfg(test)]
+    pub idle: std::sync::Arc<tokio::sync::Notify>,
+    #[cfg(test)]
+    pub claiming: std::sync::Arc<tokio::sync::Notify>,
 }
 
 #[cfg(test)]
@@ -99,6 +106,12 @@ impl Repository {
         let pool = SqlitePool::connect_with(options).await?;
         sqlx::migrate!().run(&pool).await?;
         Ok(Self {
+            wake: tokio::sync::watch::channel(None).0,
+            #[cfg(feature = "browser-tests")]
+            fake: std::sync::Arc::new(crate::provider::Fake {
+                gated: true,
+                ..Default::default()
+            }),
             pool,
             changes: Relay::new(std::mem::size_of_val),
             inbox: Limits {
@@ -112,6 +125,10 @@ impl Repository {
             before_commit: None,
             #[cfg(test)]
             after_commit: None,
+            #[cfg(test)]
+            idle: Default::default(),
+            #[cfg(test)]
+            claiming: Default::default(),
         })
     }
 
@@ -153,7 +170,9 @@ impl Repository {
             .fetch_one(&mut *tx)
             .await?;
         let mut messages = sqlx::query_as(
-            "SELECT sequence,author,body,state FROM timeline WHERE room=? ORDER BY sequence DESC LIMIT 100",
+            "SELECT sequence,author,body,CASE WHEN status='interrupted' THEN 'Interrupted' ELSE state END AS state
+             FROM timeline t LEFT JOIN runs r ON r.room=t.room AND r.output=t.sequence
+             WHERE t.room=? ORDER BY sequence DESC LIMIT 100",
         )
         .bind(id)
         .fetch_all(&mut *tx)
@@ -256,14 +275,31 @@ impl Repository {
         if accepted.revision <= 2 && std::env::var_os("SEDA_TEST_MISS_FIRST_TWO").is_some() {
             return Ok(accepted);
         }
+        if !cmd.targets().is_empty() {
+            self.wake
+                .send_replace(Some((cmd.room, accepted.sequence + 1, notice.clone())));
+        }
+        self.publish(cmd.room, notice);
+        Ok(accepted)
+    }
+
+    pub async fn agents(&self, room: i64) -> Result<Vec<(i64, String)>, Error> {
+        Ok(sqlx::query_as(
+            "SELECT id,label FROM agents WHERE room=? AND enabled=1 AND id>0 ORDER BY id",
+        )
+        .bind(room)
+        .fetch_all(&self.pool)
+        .await?)
+    }
+
+    pub fn publish(&self, room: i64, notice: Notice) {
         let _publish = Timer::new("chat.publish.duration", "relay");
-        let kind = match self.changes.publish(&subject(cmd.room), notice) {
+        let kind = match self.changes.publish(&subject(room), notice) {
             Ok(0) => "no_subscribers",
             Ok(_) => "published",
             Err(_) => "failed",
         };
         tracing::info!(target:"seda.metrics",metric="chat.publications",kind,count=1_u64);
-        Ok(accepted)
     }
 }
 
@@ -276,7 +312,8 @@ async fn reserve(
 ) -> Result<(), Error> {
     let result = sqlx::query(
         "INSERT INTO messages(room,sequence,agent,body,state)
-        SELECT room,?,id,'','Queued' FROM agents WHERE room=? AND id=? AND enabled=1",
+        SELECT room,?,id,'','Queued' FROM agents WHERE room=? AND id=? AND enabled=1
+        AND (SELECT count(*) FROM runs WHERE status='queued') < 16",
     )
     .bind(output)
     .bind(cmd.room)
@@ -287,8 +324,8 @@ async fn reserve(
         return Err(Error::Agent);
     }
     sqlx::query(
-        "INSERT INTO runs(room,output,agent,trigger_sequence,human,version,config)
-        SELECT room,?,id,?,?,version,config FROM agents WHERE room=? AND id=?",
+        "INSERT INTO runs(room,output,agent,trigger_sequence,human,version,config,enqueued_ms)
+        SELECT room,?,id,?,?,version,config,CAST(unixepoch('subsec')*1000 AS INTEGER) FROM agents WHERE room=? AND id=?",
     )
     .bind(output)
     .bind(trigger)
@@ -299,8 +336,9 @@ async fn reserve(
     .await?;
     sqlx::query(
         "INSERT INTO run_inputs(room,output,ordinal,sequence,speaker)
-        SELECT room,?,row_number() OVER (ORDER BY sequence),sequence,author FROM timeline
-        WHERE room=? AND state='Complete' AND sequence<=?",
+        SELECT room,?,row_number() OVER (ORDER BY sequence),sequence,author FROM
+        (SELECT room,sequence,author FROM timeline WHERE room=? AND state='Complete'
+         AND sequence<=? ORDER BY sequence DESC LIMIT 101)",
     )
     .bind(output)
     .bind(cmd.room)
@@ -321,7 +359,7 @@ async fn watchers_see_only_new_commits_in_their_room() {
     let mut gated = repo.clone();
     let gate = Gate::default();
     gated.before_commit = Some(gate.clone());
-    let command = SendMessage::validate(42, 1, KEY, "first", vec![], &[]).unwrap();
+    let command = SendMessage::validate(42, 1, KEY, "first", vec![]).unwrap();
     let (result, ()) = tokio::join!(gated.send(&command), async {
         gate.reached.notified().await;
         assert!(fast.try_recv().is_none());
@@ -335,7 +373,7 @@ async fn watchers_see_only_new_commits_in_their_room() {
         first.revision
     );
     assert_eq!(repo.send(&command).await.unwrap(), first);
-    let conflict = SendMessage::validate(42, 1, KEY, "conflict", vec![], &[]).unwrap();
+    let conflict = SendMessage::validate(42, 1, KEY, "conflict", vec![]).unwrap();
     assert!(matches!(repo.send(&conflict).await, Err(Error::Conflict)));
     sqlx::query(
         "CREATE TRIGGER fail AFTER INSERT ON receipts BEGIN SELECT RAISE(ABORT,'rollback'); END",
@@ -344,7 +382,7 @@ async fn watchers_see_only_new_commits_in_their_room() {
     .await
     .unwrap();
     let key = "b".repeat(32);
-    let second = SendMessage::validate(42, 1, &key, "second", vec![], &[]).unwrap();
+    let second = SendMessage::validate(42, 1, &key, "second", vec![]).unwrap();
     assert!(matches!(repo.send(&second).await, Err(Error::Database(_))));
     assert!(fast.try_recv().is_none());
     sqlx::query("DROP TRIGGER fail")

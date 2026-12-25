@@ -47,6 +47,8 @@
 !examples/chat/uv.lock
 !examples/chat/tests/
 !examples/chat/tests/*.py
+!examples/chat/tests/codex/
+!examples/chat/tests/codex/turn.rs
 !examples/chat/verification.md
 
 !src/
