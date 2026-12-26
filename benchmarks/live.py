@@ -208,14 +208,14 @@ def event(r):
             return b"".join(lines)
 
 
-def run(name, mode, seconds):
+def run(name, mode, seconds, binary):
     viewers, seed, hz = SCENARIOS[name]
     sent = {}
     seen = {}
     errors = []
     rotations = []
     delivered=threading.Condition()
-    with server(mode,pressure=name=='stalled') as s:
+    with server(mode,binary,pressure=name=='stalled') as s:
         with closing(sqlite3.connect(s.db)) as db, db:
             db.executemany(
                 "INSERT INTO messages VALUES(42,?,1,NULL,?,'Complete')",
@@ -340,6 +340,15 @@ def run(name, mode, seconds):
     return result
 
 
+def candidate_revision(root):
+    def git(*args):
+        return subprocess.check_output(['git', *args], cwd=root, text=True).strip()
+
+    if git('status', '--porcelain'):
+        raise SystemExit('Candidate measurements require a clean checkout')
+    return git('rev-parse', 'HEAD')
+
+
 if __name__ == "__main__":
 
     def timeout(*_):
@@ -351,19 +360,32 @@ if __name__ == "__main__":
     args.add_argument("--mode", choices=["disabled", "local", "otlp"])
     args.add_argument("--seconds", type=int, default=5)
     args.add_argument("--repeat", type=int, default=3)
+    args.add_argument('--candidate', action='store_true', help='Build from clean HEAD in an isolated target and stamp each release trial')
     a = args.parse_args()
     if a.scenario in (None, 'stalled'):
         from importlib.util import find_spec
         if not find_spec('h2'):
             args.error('stalled requires h2: uv run --no-project --with h2 python benchmarks/live.py ...')
+    binary = 'target/release/seda-chat'
+    revision = None
+    if a.candidate:
+        root = Path(__file__).resolve().parents[1]
+        revision = candidate_revision(root)
+        build = tempfile.TemporaryDirectory()
+        subprocess.run(['cargo', 'rustc', '--release', '--locked', '-p', 'seda-chat',
+                        '--features', 'otlp', '--target-dir', build.name, '--',
+                        '-C', 'debug-assertions=yes'], cwd=root, check=True)
+        binary = Path(build.name) / 'release/seda-chat'
+        if candidate_revision(root) != revision:
+            raise SystemExit('Candidate changed during build')
     for rep in range(a.repeat):
         for name in [a.scenario] if a.scenario else SCENARIOS:
             for mode in [a.mode] if a.mode else ["disabled", "local", "otlp"]:
                 signal.alarm(a.seconds + 45)
                 try:
-                    result = run(name, mode, a.seconds)
+                    result = run(name, mode, a.seconds, binary)
                 except Exception as error:
                     result = dict(name=name, mode=mode, incomplete=type(error).__name__)
                 finally:
                     signal.alarm(0)
-                print(json.dumps(dict(rep=rep, **result)), flush=True)
+                print(json.dumps(dict(revision=revision, rep=rep, **result)), flush=True)
