@@ -1,4 +1,4 @@
-"""Loopback watch workload. Run from the workspace root on Unix."""
+"""Loopback workload. Run from the workspace root with uv run --with h2 benchmarks/live.py."""
 
 import argparse
 import http.client
@@ -52,6 +52,7 @@ def server(
     *,
     block_logs=False,
     metric_interval=None,
+    pressure=False,
 ):
     with (
         tempfile.TemporaryDirectory() as tmp,
@@ -76,6 +77,8 @@ def server(
         )
         if metric_interval is not None:
             env["OTEL_METRIC_EXPORT_INTERVAL"] = str(metric_interval)
+        if pressure:
+            env['SEDA_BENCH_PRESSURE']='1'
         with (
             tempfile.TemporaryFile() as logs,
             subprocess.Popen(
@@ -151,16 +154,47 @@ def csrf(port, cookie):
     return re.search(b'name="csrf" value="([^"]+)"', page)[1].decode()
 
 
-def subscribe(port, cookie, slow=False):
+def subscribe(port, cookie):
     c = http.client.HTTPConnection("127.0.0.1", port, timeout=6)
     c.connect()
-    if slow:
-        c.sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 8192)
     c.request("GET", "/rooms/42/live", headers={"Cookie": cookie})
     r = c.getresponse()
     assert r.status == 200, r.status
     assert b"timeline" in event(r)
     return c, r
+
+
+def stall_stream(port, cookie):
+    from h2.connection import H2Connection
+    from h2.events import DataReceived, ResponseReceived, StreamEnded, StreamReset
+    from h2.settings import SettingCodes
+
+    conn = H2Connection()
+    conn.initiate_connection()
+    conn.update_settings({SettingCodes.INITIAL_WINDOW_SIZE: 1024})
+    conn.send_headers(1, [(':method','GET'),(':scheme','http'),(':authority',f'127.0.0.1:{port}'),(':path','/rooms/42/live'),('cookie',cookie)],end_stream=True)
+    sock=socket.create_connection(('127.0.0.1',port),timeout=4)
+    try:
+        sock.sendall(conn.data_to_send())
+        received=0
+        while received<1024:
+            data=sock.recv(65536)
+            if not data:
+                raise EOFError('stalled stream closed')
+            for frame in conn.receive_data(data):
+                if isinstance(frame,ResponseReceived) and dict(frame.headers)[b':status']!=b'200':
+                    raise ValueError('live request rejected')
+                if isinstance(frame,(StreamEnded,StreamReset)):
+                    raise EOFError('no stalled response')
+                if isinstance(frame,DataReceived):
+                    received+=frame.flow_controlled_length
+            sock.sendall(conn.data_to_send())
+        if received!=1024:
+            raise ValueError('window not enforced')
+        return sock
+    except BaseException:
+        sock.close()
+        raise
 
 
 def event(r):
@@ -174,13 +208,14 @@ def event(r):
             return b"".join(lines)
 
 
-def run(name, mode, seconds):
+def run(name, mode, seconds, binary):
     viewers, seed, hz = SCENARIOS[name]
     sent = {}
     seen = {}
     errors = []
     rotations = []
-    with server(mode) as s:
+    delivered=threading.Condition()
+    with server(mode,binary,pressure=name=='stalled') as s:
         with closing(sqlite3.connect(s.db)) as db, db:
             db.executemany(
                 "INSERT INTO messages VALUES(42,?,1,NULL,?,'Complete')",
@@ -202,19 +237,19 @@ def run(name, mode, seconds):
                     if marker >= 0:
                         i = int(data[marker + 13 : marker + 21])
                         if i >= hz:
-                            seen.setdefault((index, i), at - sent[i])
+                            with delivered:
+                                seen.setdefault((index, i), at - sent[i])
+                                delivered.notify()
             except Exception as exc:
                 if not stop.is_set():
                     errors.append(type(exc).__name__)
 
         def connect(j):
-            slow = j >= healthy
-            c, r = subscribe(s.port, sessions[j], slow)
+            c, r = subscribe(s.port, sessions[j])
             stop = threading.Event()
             t = threading.Thread(target=watch, args=(j, r, stop), daemon=True)
             readers[j] = (c, r, t, stop)
-            if not slow:
-                t.start()
+            t.start()
 
         def disconnect(j):
             c, r, t, stop = readers.pop(j)
@@ -226,10 +261,11 @@ def run(name, mode, seconds):
             r.close()
             c.close()
 
-        for j in range(viewers):
+        for j in range(healthy):
             connect(j)
+        stalled=stall_stream(s.port,sessions[-1]) if name=='stalled' else None
         start = clock()
-        accepted = 0
+        accepted = set()
         for i in range((seconds + 1) * hz):
             time.sleep(max(0, start + i / hz - clock()))
             if name == "churn" and i >= hz and i % hz == 0:
@@ -247,20 +283,30 @@ def run(name, mode, seconds):
             if status != 303:
                 errors.append(status)
             elif i >= hz:
-                accepted += 1
+                accepted.add(i)
         time.sleep(max(0, start + seconds + 1 - clock()))
         elapsed = clock() - start - 1
+        deadline=start+seconds+1+1.0
+        with delivered:
+            delivered.wait_for(lambda:len(seen)>=healthy*len(accepted),timeout=max(0,deadline-clock()))
+            samples={key:value for key,value in seen.items() if key[1] in accepted and sent[key[1]]+value<=deadline}
+        if stalled:
+            stalled.close()
         for j in list(readers):
             disconnect(j)
         time.sleep(0.1)
-    values = sorted(seen.values())
+    values = sorted(samples.values())
+    missing={i:sum((viewer,i) not in samples for viewer in range(healthy)) for i in sorted(accepted)}
     result = dict(
         name=name,
         mode=mode,
         n=len(values),
         offered=hz * seconds,
-        rate=accepted / elapsed,
-        missed=healthy * accepted - len(values),
+        accepted=len(accepted),
+        rate=len(accepted) / elapsed,
+        missed=healthy * len(accepted) - len(values),
+        missing_by_revision={i:n for i,n in missing.items() if n},
+        drain_deliveries=sum(sent[i]+latency>start+seconds+1 for (_,i),latency in samples.items()),
         errors=errors,
         rotations=rotations,
         cpu=s.cpu,
@@ -286,8 +332,21 @@ def run(name, mode, seconds):
             ),
             default=0,
         )
-        result["pressure"] = "confirmed" if wait > 1 / hz else "inconclusive"
+        count=re.search(rb'(?m)^benchmark_slow_sends=(\d+)$',s.logs)
+        result['slow_send_timeouts']=int(count[1]) if count else None
+        result['max_wait_seconds']=wait if mode!='disabled' else None
+        confirmed=result['slow_send_timeouts']==1 and (mode=='disabled' or wait>1/hz)
+        result["pressure"] = "confirmed" if confirmed else "inconclusive"
     return result
+
+
+def candidate_revision(root):
+    def git(*args):
+        return subprocess.check_output(['git', *args], cwd=root, text=True).strip()
+
+    if git('status', '--porcelain'):
+        raise SystemExit('Candidate measurements require a clean checkout')
+    return git('rev-parse', 'HEAD')
 
 
 if __name__ == "__main__":
@@ -301,15 +360,32 @@ if __name__ == "__main__":
     args.add_argument("--mode", choices=["disabled", "local", "otlp"])
     args.add_argument("--seconds", type=int, default=5)
     args.add_argument("--repeat", type=int, default=3)
+    args.add_argument('--candidate', action='store_true', help='Build from clean HEAD in an isolated target and stamp each release trial')
     a = args.parse_args()
+    if a.scenario in (None, 'stalled'):
+        from importlib.util import find_spec
+        if not find_spec('h2'):
+            args.error('stalled requires h2: uv run --no-project --with h2 python benchmarks/live.py ...')
+    binary = 'target/release/seda-chat'
+    revision = None
+    if a.candidate:
+        root = Path(__file__).resolve().parents[1]
+        revision = candidate_revision(root)
+        build = tempfile.TemporaryDirectory()
+        subprocess.run(['cargo', 'rustc', '--release', '--locked', '-p', 'seda-chat',
+                        '--features', 'otlp', '--target-dir', build.name, '--',
+                        '-C', 'debug-assertions=yes'], cwd=root, check=True)
+        binary = Path(build.name) / 'release/seda-chat'
+        if candidate_revision(root) != revision:
+            raise SystemExit('Candidate changed during build')
     for rep in range(a.repeat):
         for name in [a.scenario] if a.scenario else SCENARIOS:
             for mode in [a.mode] if a.mode else ["disabled", "local", "otlp"]:
                 signal.alarm(a.seconds + 45)
                 try:
-                    result = run(name, mode, a.seconds)
+                    result = run(name, mode, a.seconds, binary)
                 except Exception as error:
                     result = dict(name=name, mode=mode, incomplete=type(error).__name__)
                 finally:
                     signal.alarm(0)
-                print(json.dumps(dict(rep=rep, **result)), flush=True)
+                print(json.dumps(dict(revision=revision, rep=rep, **result)), flush=True)

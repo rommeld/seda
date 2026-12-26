@@ -12,6 +12,9 @@
 !/.github/dependabot.yml
 !/.github/workflows/
 !/.github/workflows/chat-browser.yml
+!/.github/workflows/preview.yml
+!/release/
+!/release/*.py
 
 !/benchmarks/
 !/benchmarks/src/
@@ -24,6 +27,7 @@
 
 !/crates/
 !/crates/*/
+!/crates/*/LICENSE
 !/crates/*/src/
 !/crates/*/src/*.rs
 

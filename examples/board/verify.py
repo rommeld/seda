@@ -29,8 +29,8 @@ def standalone(project):
         (BOARD / "Cargo.toml")
         .read_text()
         .replace(
-            'seda = { path = "../.." }',
-            f'web = {{ package = "seda", path = "{ROOT.as_posix()}" }}',
+            'seda = { package = "seda-web", path = "../.." }',
+            f'web = {{ package = "seda-web", path = "{ROOT.as_posix()}" }}',
         )
     )
     (project / "Cargo.toml").write_text(manifest)
@@ -81,8 +81,9 @@ def server(binary, mode):
                 "board delivery",
                 "board enqueue",
                 "seda.writer.events",
-                "seda.http",
-                "seda.relay",
+                "seda.http.head.duration",
+                "seda.writer.first.duration",
+                "seda.relay.publish.duration",
             ]:
                 assert signal_name in output, signal_name
             assert "private-marker" not in output and "proofs" not in output

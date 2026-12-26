@@ -67,6 +67,8 @@ async fn main() -> Result<()> {
     let app = configured_chat(repository.clone(), limits.clone(), config, shutdown.clone())?;
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await?;
     let address = listener.local_addr()?;
+    #[cfg(debug_assertions)]
+    let pressure = std::env::var_os("SEDA_BENCH_PRESSURE").map(|_| limits.clone());
     let telemetry = telemetry::start(limits, repository.changes.clone())?;
     tracing::info!(target:"seda.metrics",metric="chat.startup.duration",value=started.elapsed().as_secs_f64());
     repository.recover().await?;
@@ -121,6 +123,10 @@ async fn main() -> Result<()> {
         }
     }
     tracing::info!(target:"seda.metrics",metric="chat.drain.duration",value=start.elapsed().as_secs_f64());
+    #[cfg(debug_assertions)]
+    if let Some(limits) = pressure {
+        eprintln!("benchmark_slow_sends={}", limits.stats().slow_sends);
+    }
     if let Some(telemetry) = telemetry {
         let (done, wait) = tokio::sync::oneshot::channel();
         std::thread::spawn(move || {

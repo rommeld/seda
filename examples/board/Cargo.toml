@@ -8,7 +8,7 @@ publish = false
 unwrap_used = "deny"
 
 [dependencies]
-seda = { path = "../.." }
+seda = { package = "seda-web", path = "../.." }
 http = "1"
 http-body-util = "0.1"
 hyper = "1"

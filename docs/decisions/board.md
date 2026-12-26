@@ -1,5 +1,13 @@
 # Consumer decisions
 
+## Distribution and ownership
+
+Use `seda-web` for distribution and `seda` for the library target and import. This distinguishes the web framework without changing application imports. The preview declaration is `seda = { package = "seda-web", version = "=0.1.0" }`.
+
+All four packages share that version. `seda-path`, `seda-writer` and `seda-macros` retain their dependency keys. Their Rust targets use underscores. Path and Writer are independent. Macros needs path. The facade needs all three. Keep board, chat and benchmarks private.
+
+On 2026-12-26 crates.io returned 404 for each name and its underscore spelling. No registry owner was listed. The maintainer confirmed a verified email and an unexpired `publish-new` scope covering all four names. Neither a lookup nor a dry run reserves a name or guarantees permission. Recheck names, versions and account access before tagging and uploading. If any name conflicts, stop and rehearse the graph again with a verified replacement.
+
 ## Routing
 
 Keep matchit private. Both applications use `route!` for captures and reverse URLs. A second router would duplicate method, precedence and decoding rules. `tests/routes.rs` checks encoded values, static precedence and fallback scopes. The board tests send generated actions over HTTP. Revisit for a concrete unsupported route or a measured dispatch bottleneck.

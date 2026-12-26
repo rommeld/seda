@@ -14,5 +14,5 @@ http = "1"
 http-body-util = "0.1"
 hyper = { version = "1", features = ["http1", "client"] }
 hyper-util = { version = "0.1.22", features = ["tokio"] }
-seda = { path = ".." }
+seda = { package = "seda-web", path = ".." }
 tokio = { version = "1", features = ["io-util", "macros", "net", "process", "rt", "time"] }
