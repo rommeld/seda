@@ -12,6 +12,7 @@ route!(pub LIVE, GET, "/rooms/{room}/live", { room: i64 });
 route!(ASSET, GET, "/assets/{fingerprint}/{file}", { fingerprint: String, file: String });
 
 pub struct Client {
+    pub stylesheet: String,
     pub import_map: String,
     pub url: String,
 }
@@ -24,6 +25,10 @@ pub fn assets(builder: &mut AppBuilder) -> anyhow::Result<Client> {
     )?);
     let module = assets.url("datastar-1.0.5.js").expect("module in manifest");
     let client = Client {
+        stylesheet: assets
+            .url("paper.css")
+            .expect("stylesheet in manifest")
+            .to_owned(),
         import_map: format!(r#"{{"imports":{{"datastar":"{module}"}}}}"#),
         url: assets
             .url("chat.js")

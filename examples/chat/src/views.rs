@@ -19,43 +19,63 @@ pub struct Draft {
 }
 
 #[cfg(any(debug_assertions, test))]
-pub fn login() -> Html {
-    layout(
+pub fn login(client: &crate::live::Client) -> Html {
+    document(
         "Local login",
+        client,
+        false,
         Html::from_maud(html! {
             h1 {"Local login"}
-            @for (id,name) in [(1,"Alice"),(2,"Bob"),(3,"Eve")] {
-                form method="post" action=(format!("/login/{id}")) {button type="submit" {(name)}}
+            p.intro { "Choose a profile to enter the reading room." }
+            div.directory {
+                @for (id,name) in [(1,"Alice"),(2,"Bob"),(3,"Eve")] {
+                    form method="post" action=(format!("/login/{id}")) {button type="submit" {(name)}}
+                }
             }
         }),
     )
 }
 
-fn layout(title: &str, content: Html) -> Html {
-    document(title, None, content)
-}
-
-fn document(title: &str, client: Option<&crate::live::Client>, content: Html) -> Html {
+fn document(title: &str, client: &crate::live::Client, live: bool, content: Html) -> Html {
     Html::from_maud(html! { (DOCTYPE) html lang="en" {
         head { meta charset="utf-8"; title { (title) }
-            @if let Some(client) = client {
+            meta name="viewport" content="width=device-width, initial-scale=1";
+            link rel="stylesheet" href=(&client.stylesheet);
+            @if live {
                 script type="importmap" { (Html::trusted_markup(client.import_map.clone())) }
                 script type="module" src=(&client.url) {}
             }
         }
-        body { main { (content) } }
+        body {
+            header {
+                div.brand { "Seda" em { "." } }
+                @if live { a href="/rooms" { "← All rooms" } }
+                @else { span { "Private correspondence" } }
+            }
+            main {
+                aside aria-hidden="true" {
+                    span { "The dispatch" }
+                    (Html::trusted_markup(include_str!("../assets/flight.svg").to_owned()))
+                    i { "From one desk to another." }
+                }
+                article { (content) }
+            }
+        }
     } })
 }
 
-pub fn list(links: &[(i64, String)]) -> Html {
-    layout(
+pub fn list(links: &[(i64, String)], client: &crate::live::Client) -> Html {
+    document(
         "Rooms",
+        client,
+        false,
         Html::from_maud(html! {
             h1 { "Rooms" }
             @if links.is_empty() {
                 p { "You aren't a member of any rooms yet." }
             } @else {
-                ul { @for (id, href) in links { li { a href=(href) { "Room " (id) } } } }
+                p.intro { "Choose a conversation." }
+                ul.directory { @for (id, href) in links { li { a href=(href) { "Room " (id) } } } }
             }
         }),
     )
@@ -75,11 +95,14 @@ pub fn room(
         .expect("room live route");
     document(
         &title,
-        Some(client),
+        client,
+        true,
         Html::from_maud(html! {
             section id=(format!("room-{}", room.id)) data-init="@chatLive()" data-live-url=(live) {
-                h1 { (&title) }
-                div { span id="connection" role="status" {} button id="reconnect" type="button" hidden { "Reconnect" } }
+                div.heading {
+                    h1 { (&title) }
+                    div { span id="connection" role="status" {} button id="reconnect" type="button" hidden { "Reconnect" } }
+                }
                 div id="announcements" aria-live="polite" {}
                 (timeline(room,&draft.csrf))
                 (composer(action, draft, error))
@@ -171,7 +194,7 @@ pub fn composer(action: &Action, draft: &Draft, error: Option<&str>) -> Html {
     Html::from_maud(html! {
         form id="composer" aria-label="Message composer" method=(action.method.as_str()) action=(&action.url) data-on:submit__prevent="@chatSend()" {
             label for="message" { "Message" }
-            textarea id="message" name="message" aria-invalid=[error.map(|_| "true")] aria-describedby=[described_by] {
+            textarea id="message" name="message" placeholder="Write a message…" aria-invalid=[error.map(|_| "true")] aria-describedby=[described_by] {
                 ("\n") (&draft.message)
             }
             @if let Some(error) = error { p id="message-error" { (error) } }

@@ -486,6 +486,7 @@ async fn revocation_discards_unread_frames_while_producer_is_blocked() {
             repository: repo.clone(),
             sessions,
             client: std::sync::Arc::new(live::Client {
+                stylesheet: String::new(),
                 import_map: String::new(),
                 url: String::new(),
             }),
@@ -550,6 +551,7 @@ async fn unpolled_body_does_not_hold_a_transaction_or_block_a_healthy_viewer() {
             repository: repo.clone(),
             sessions,
             client: Arc::new(live::Client {
+                stylesheet: String::new(),
                 import_map: String::new(),
                 url: String::new(),
             }),
@@ -944,7 +946,8 @@ fn assert_room_markup(reply: &Reply) {
             "#room-42 > #composer[method=POST][action='/rooms/42/messages']",
             1,
         ),
-        ("#room-42 > div > #connection", 1),
+        ("#room-42 .heading #connection", 1),
+        ("head > link[rel=stylesheet][href^='/assets/']", 1),
         (
             "#timeline form, #timeline script, #timeline input, #timeline [data-init]",
             0,
@@ -1150,7 +1153,17 @@ async fn rejected_forms_never_allocate() {
     let body = page.form("hi");
     let list = s.exchange("/rooms", &eve, None).await;
     assert_eq!(list.status, 200);
-    assert!(!list.body.contains("42"));
+    let dom = Html::parse_document(&list.body);
+    assert!(
+        dom.select(&Selector::parse("a[href^='/rooms/']").unwrap())
+            .next()
+            .is_none()
+    );
+    assert!(
+        !dom.root_element()
+            .text()
+            .any(|text| text.contains("Room 42"))
+    );
     assert_eq!(s.room(&eve).await.status, 404);
     assert_eq!(s.submit(&eve, &body).await.status, 404);
     for cookie in ["", "chat=invalid"] {

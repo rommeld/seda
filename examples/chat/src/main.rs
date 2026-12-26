@@ -153,12 +153,13 @@ impl From<Error> for WriteError {
 }
 
 #[cfg(any(debug_assertions, test))]
-fn development(builder: &mut AppBuilder, sessions: Sessions) {
+fn development(builder: &mut AppBuilder, sessions: Sessions, client: Arc<live::Client>) {
     use http::{Response, header};
     route!(LOGIN, GET, "/login", {});
     route!(SWITCH, POST, "/login/{human}", { human: i64 });
-    builder.writer_route(&LOGIN, |_, _, writer| async move {
-        writer.html(views::login()).await
+    builder.writer_route(&LOGIN, move |_, _, writer| {
+        let page = views::login(&client);
+        async move { writer.html(page).await }
     });
     builder.route(&SWITCH, move |req, SwitchParams { human }| {
         let host = req
@@ -220,7 +221,7 @@ fn configured_chat(
     };
     #[cfg(any(debug_assertions, test))]
     if config.proxy.is_none() {
-        development(&mut builder, rooms.sessions.clone());
+        development(&mut builder, rooms.sessions.clone(), rooms.client.clone());
     }
     #[cfg(all(feature = "browser-tests", debug_assertions))]
     if config.proxy.is_none() {
@@ -253,7 +254,7 @@ fn configured_chat(
             for room in rooms.repository.rooms(session.human).await? {
                 links.push((room, SHOW.href(&ShowParams { room }).map_err(internal)?));
             }
-            writer.html(views::list(&links)).await
+            writer.html(views::list(&links, &rooms.client)).await
         }
     });
     let cancel = rooms.clone();

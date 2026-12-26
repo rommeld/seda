@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 300 340" fill="none">
+  <defs>
+    <pattern id="screen" width="4" height="4" patternUnits="userSpaceOnUse" patternTransform="rotate(25)">
+      <circle cx="2" cy="2" r="1.2" fill="#201f19"/>
+    </pattern>
+  </defs>
+  <circle cx="151" cy="144" r="113" fill="#e74a27"/>
+  <path d="M38 144a113 113 0 0 0 226 0Z" fill="url(#screen)"/>
+  <g stroke="#201f19" stroke-width="2" stroke-linejoin="round">
+    <path d="M2 302c134 37 232-53 133-66-76-10-60 92-8-27" stroke-dasharray="6 5"/>
+    <path fill="#fffaf0" d="m14 119 269-58-99 154-54-47Z"/>
+    <path fill="#201f19" d="m104 157 179-96-154 107-8 47Z"/>
+    <path fill="#fffaf0" d="m121 215 8-47 27 23Z"/>
+    <path fill="url(#screen)" d="m121 215 8-47 27 23Z"/>
+    <path d="m190 190 44-60M44 120l75-16M33 176l42-11m-21 25 24-9m-4 18 12-6"/>
+    <path fill="#201f19" d="m62 28 3 16 15 3-15 3-3 16-3-16-15-3 15-3ZM240 246l3 12 12 3-12 3-3 12-3-12-12-3 12-3Z"/>
+  </g>
+</svg>
