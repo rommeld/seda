@@ -209,8 +209,33 @@ async fn pressure() {
         .into_data()
         .expect("data");
     assert!(String::from_utf8_lossy(&first).contains("data-revision=\"20\""));
+    let dropped = board.changes.stats().dropped;
+    for rev in 21..=40 {
+        board.set(TaskId(1), rev % 2 == 1).expect("update");
+        assert!(event().await.contains(&format!("data-revision=\"{rev}\"")));
+    }
+    let mut pending = TcpStream::connect(addr).await.expect("command");
+    pending.write_all(format!("POST /board/tasks/2 HTTP/1.1\r\nHost: {addr}\r\nExpect: 100-continue\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: 9\r\n\r\n").as_bytes()).await.expect("headers");
+    let mut interim = [0; 25];
+    pending
+        .read_exact(&mut interim)
+        .await
+        .expect("handler polling body");
+    assert_eq!(&interim, b"HTTP/1.1 100 Continue\r\n\r\n");
+    assert!(board.changes.stats().dropped > dropped);
+    assert_eq!(board.changes.stats().subscriptions, 2);
+    assert_eq!(limits.stats().frames, 4);
     stop.send(()).expect("stop");
-    task.await.expect("join").expect("serve");
+    timeout(Duration::from_secs(1), task)
+        .await
+        .expect("shutdown before slow send timeout")
+        .expect("join")
+        .expect("serve");
+    assert_eq!(board.snapshot().revision, 40);
+    assert!(!board.snapshot().done[1]);
+    assert!(TcpStream::connect(addr).await.is_err());
+    assert_eq!(pending.read(&mut [0]).await.expect("closed command"), 0);
+    assert_eq!(limits.stats().slow_sends, 0);
     drop((fresh, healthy, client));
     let _ = driver.await;
     assert_eq!(board.changes.stats().subscriptions, 0);

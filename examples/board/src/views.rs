@@ -5,9 +5,9 @@ use crate::{
 use maud::{DOCTYPE, html};
 use seda::Html;
 
-fn tasks(state: &Snapshot) -> maud::Html {
+fn tasks(state: &Snapshot) -> Html {
     let completed = state.done.iter().filter(|v| **v).count();
-    html! {
+    Html::from_maud(html! {
         section id="tasks" data-revision=(state.revision) {
             output aria-live="polite" { (completed) " of " (LABELS.len()) " complete" }
             @for (i,label) in LABELS.iter().enumerate(){
@@ -19,7 +19,7 @@ fn tasks(state: &Snapshot) -> maud::Html {
                 }
             }
         }
-    }
+    })
 }
 
 pub fn page(state: &Snapshot) -> Html {
@@ -41,8 +41,9 @@ pub fn page(state: &Snapshot) -> Html {
 }
 
 pub fn event(state: &Snapshot) -> String {
+    let fragment = tasks(state);
     format!(
         "event: datastar-patch-elements\ndata: elements {}\n\n",
-        tasks(state).into_string()
+        fragment.as_str()
     )
 }

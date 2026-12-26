@@ -2,6 +2,7 @@ use http::{HeaderValue, Response, StatusCode, header};
 use seda::{App, AppBuilder, LiveLimits, Prefix, WriteError, input, route};
 use std::{path::PathBuf, sync::Arc, time::Duration};
 use tokio::net::TcpListener;
+use tracing::Instrument;
 
 mod boundary;
 mod model;
@@ -67,8 +68,14 @@ fn build(board: Arc<Board>, limits: LiveLimits) -> App {
     builder.writer_live(
         &LIVE,
         limits,
-        move |_, _, writer| {
+        move |req, _, writer| {
             let board = board.clone();
+            let id = req
+                .extensions()
+                .get::<tower_http::request_id::RequestId>()
+                .and_then(|id| id.header_value().to_str().ok())
+                .unwrap_or("none");
+            let span = tracing::info_span!("board.live", receiver = id);
             async move {
                 let mut updates = board.subscribe();
                 let mut stream = writer.start_sse().await?;
@@ -89,6 +96,7 @@ fn build(board: Arc<Board>, limits: LiveLimits) -> App {
                     }
                 }
             }
+            .instrument(span)
         },
         |_| {
             let mut response = Response::new(());

@@ -1688,6 +1688,7 @@ name = "seda-bench"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "futures-util",
  "http 1.6.0",
  "http-body-util",
  "hyper",

@@ -86,8 +86,48 @@ def server(binary, mode):
             ]:
                 assert signal_name in output, signal_name
             assert "private-marker" not in output and "proofs" not in output
+            for event in ("board delivery", "board enqueue"):
+                receivers = {
+                    match[1]
+                    for line in output.splitlines()
+                    if event in line
+                    and "revision=1 " in line + " "
+                    and (match := re.search(r'receiver="?(\d+)', line))
+                }
+                assert len(receivers) == 2, (event, receivers)
         else:
             assert not output
+
+
+def rapid_changes(a, b):
+    a.evaluate("""() => {
+        const send = window.fetch.bind(window)
+        const gate = new Promise(resolve => window.releaseFirst = resolve)
+        window.writes = []
+        window.fetch = async (url, init) => {
+            if (String(url).endsWith('/tasks/1')) {
+                writes.push(init.body.get('done'))
+                if (writes.length === 1) await gate
+            }
+            return send(url, init)
+        }
+    }""")
+    box = a.locator("#task-1")
+    box.click()
+    a.wait_for_function("writes.length === 1")
+    box.click()
+    a.locator("#task-3").click()
+    expect(b.locator("#task-3")).to_be_checked()
+    assert a.evaluate("writes") == ["true"]
+    a.evaluate("releaseFirst()")
+    for viewer in (a, b):
+        expect(viewer.locator("#tasks")).to_have_attribute("data-revision", "5")
+        expect(viewer.locator("#task-1")).not_to_be_checked()
+        expect(viewer.locator("output")).to_have_text("1 of 3 complete")
+    assert a.evaluate("writes") == ["true", "false"]
+    a.locator("#task-3").click()
+    for viewer in (a, b):
+        expect(viewer.locator("output")).to_have_text("0 of 3 complete")
 
 
 def verify(binary, browser, mode):
@@ -119,6 +159,7 @@ def verify(binary, browser, mode):
                     viewer.locator("#tasks proofs, #tasks script, #tasks [onclick]")
                 ).to_have_count(0)
             expect(box).to_be_focused()
+        rapid_changes(a, b)
         assert len(connections) == 3, connections
         assert (
             a.request.post(url + "/tasks/1", form={"done": "private-marker"}).status
