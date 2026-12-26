@@ -1,0 +1,26 @@
+[package]
+name = "seda-board"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lints.clippy]
+unwrap_used = "deny"
+
+[dependencies]
+seda = { path = "../.." }
+http = "1"
+http-body-util = "0.1"
+hyper = "1"
+maud = "0.28"
+serde = { version = "1", features = ["derive"] }
+tokio = { version = "1", features = ["macros", "rt", "net", "signal", "time"] }
+tower = { version = "0.5", features = ["util"] }
+tower-http = { version = "0.6", features = ["fs", "request-id"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt"] }
+
+[dev-dependencies]
+hyper = { version = "1", features = ["client", "http2"] }
+hyper-util = {version = "0.1", features = ["tokio"]}
+tokio = { version = "1", features = ["io-util", "sync"] }

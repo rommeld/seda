@@ -116,9 +116,9 @@ async fn measure(address: SocketAddr, path: &'static str, requests: usize) -> Re
     times.sort_unstable();
     let micros = |percent: usize| times[times.len() * percent / 100 - 1].as_secs_f64() * 1e6;
     println!(
-        "{path}: p50={:.1} us p95={:.1} us {:.0} req/s",
+        "{path}: p50={:.1} us p99={:.1} us {:.0} req/s",
         micros(50),
-        micros(95),
+        micros(99),
         times.len() as f64 / elapsed
     );
     Ok(())
@@ -133,11 +133,15 @@ async fn rss(pid: u32) -> Result<u64> {
     Ok(std::str::from_utf8(&output.stdout)?.trim().parse()?)
 }
 
-async fn slow_readers(address: SocketAddr, pid: u32) -> Result<Vec<TcpStream>> {
+async fn slow_readers(
+    address: SocketAddr,
+    pid: u32,
+    readers_count: usize,
+) -> Result<Vec<TcpStream>> {
     let idle = rss(pid).await?;
     let mut readers = Vec::new();
     let request = format!("GET {SLOW} HTTP/1.1\r\nHost: localhost\r\n\r\n");
-    for _ in 0..READERS {
+    for _ in 0..readers_count {
         let socket = TcpSocket::new_v4()?;
         socket.set_recv_buffer_size(16 * 1024)?;
         let mut reader = socket.connect(address).await?;
@@ -160,7 +164,7 @@ async fn slow_readers(address: SocketAddr, pid: u32) -> Result<Vec<TcpStream>> {
         }
     }
     println!(
-        "{READERS} slow readers: idle={idle} KiB peak={peak} KiB growth={} KiB",
+        "{readers_count} slow readers: idle={idle} KiB peak={peak} KiB growth={} KiB",
         peak - idle
     );
     Ok(readers)
@@ -189,25 +193,50 @@ async fn run() -> Result<()> {
         .nth(1)
         .context("usage: measure SERVER_BINARY [--writer]")?;
     let writer = std::env::args().nth(2).as_deref() == Some("--writer");
-    let mut server = Command::new(binary)
-        .stdout(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()?;
+    let mut command = Command::new(binary);
+    if std::env::args().nth(2).as_deref() == Some("--hyper") {
+        command.arg("--hyper");
+    }
+    let mut server = command.stdout(Stdio::piped()).kill_on_drop(true).spawn()?;
     let pid = server.id().context("server exited")?;
     let mut address = String::new();
     BufReader::new(server.stdout.take().context("missing server stdout")?)
         .read_line(&mut address)
         .await?;
     let address = address.trim().parse()?;
+    if std::env::var("SEDA_ROWS").as_deref() == Ok("0") {
+        ensure!(
+            fetch(&mut connect(address).await?, SHOW).await?.1 == room(42).as_bytes(),
+            "small body"
+        );
+        measure(address, SHOW, 1000).await?;
+        server.kill().await?;
+        return Ok(());
+    }
     verify(address).await?;
-    measure(address, SHOW, 10_000).await?;
+    measure(
+        address,
+        SHOW,
+        if std::env::var_os("SEDA_CASE").is_some() {
+            1000
+        } else {
+            10_000
+        },
+    )
+    .await?;
     measure(address, LIVE, 25).await?;
     let before = if writer {
         Some(stats(address).await?)
     } else {
         None
     };
-    let readers = slow_readers(address, pid).await?;
+    let mixed = std::env::var_os("SEDA_CASE").is_some();
+    let count = if mixed { READERS - CLIENTS } else { READERS };
+    let readers = slow_readers(address, pid, count).await?;
+    if mixed {
+        measure(address, LIVE, 2).await?;
+        measure(address, LIVE, 2).await?;
+    }
     if let Some(before) = before {
         ensure!(
             before[..4] == [64, 64, 0, 0],
@@ -215,7 +244,7 @@ async fn run() -> Result<()> {
         );
         let during = stats(address).await?;
         ensure!(
-            during[..2] == [0, 0] && during[2] > 0,
+            during[..2] == [READERS - count, READERS - count] && during[2] > 0,
             "missing slow readers: {during:?}"
         );
         drop(readers);
@@ -231,7 +260,36 @@ async fn run() -> Result<()> {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         }).await.context("permits not restored after disconnect")??;
+    } else {
+        drop(readers);
     }
+    timeout(Duration::from_secs(2), async {
+        loop {
+            let res = connect(address)
+                .await?
+                .send_request(
+                    Request::get("/tasks")
+                        .header("host", "localhost")
+                        .body(Empty::new())?,
+                )
+                .await?;
+            ensure!(res.status() == 200, "no runtime metrics");
+            let bytes = res.collect().await?.to_bytes();
+            if bytes == "1" {
+                println!("remaining tasks excluding probe: 0");
+                return Ok::<_, anyhow::Error>(());
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .context("tasks retained")??;
+    let cpu = Command::new("ps")
+        .args(["-o", "time=", "-p", &pid.to_string()])
+        .output()
+        .await?;
+    ensure!(cpu.status.success(), "server exited");
+    println!("server CPU {}", std::str::from_utf8(&cpu.stdout)?.trim());
     server.kill().await?;
     Ok(())
 }
