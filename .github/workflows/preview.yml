@@ -15,6 +15,7 @@ jobs:
           persist-credentials: false
       - uses: astral-sh/setup-uv@v7
       - run: rustup toolchain install 1.95.0 stable nightly --profile minimal
+      - run: python3 -m unittest -v release/test_draft.py
       - run: cargo test --workspace --locked
       - run: cargo test --workspace --all-features --locked
       - run: cargo test --locked -p seda-board -- --ignored

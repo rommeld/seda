@@ -15,7 +15,6 @@
 !/.github/workflows/preview.yml
 !/release/
 !/release/*.py
-!/release/*.md
 
 !/benchmarks/
 !/benchmarks/src/
