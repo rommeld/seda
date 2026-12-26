@@ -13,7 +13,7 @@ class Draft(unittest.TestCase):
             for mode in ('disabled','local','otlp'):
                 for rep in range(3):
                     self.rows.append(dict(revision='a'*40,name=case,mode=mode,rep=rep,n=viewers*posts,offered=posts,accepted=posts,missed=0,drain_deliveries=0,errors=[],pressure='confirmed',slow_send_timeouts=1,max_wait_seconds=2,p50=1,p95=2,p99=3,cpu=1,rss=1,pool=dict(streams=0,producers=0,frames=0,bytes=0),metrics={'chat.patch.size kind=timeline':dict(n=1,sum=100)}))
-        self.report=dict(revision='a'*40,packages={name:dict(version='0.1.0-preview.1',sha256='b'*64) for name in ('seda-web','seda-path','seda-macros','seda-writer')})
+        self.report=dict(revision='a'*40,packages={name:dict(version='0.1.0',sha256='b'*64) for name in ('seda-web','seda-path','seda-macros','seda-writer')})
 
     def generate(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -1719,7 +1719,7 @@ dependencies = [
 
 [[package]]
 name = "seda-macros"
-version = "0.1.0-preview.1"
+version = "0.1.0"
 dependencies = [
  "quote",
  "seda-path",
@@ -1728,7 +1728,7 @@ dependencies = [
 
 [[package]]
 name = "seda-path"
-version = "0.1.0-preview.1"
+version = "0.1.0"
 dependencies = [
  "percent-encoding",
  "thiserror",
@@ -1736,7 +1736,7 @@ dependencies = [
 
 [[package]]
 name = "seda-web"
-version = "0.1.0-preview.1"
+version = "0.1.0"
 dependencies = [
  "cap-fs-ext",
  "cap-std",
@@ -1770,7 +1770,7 @@ dependencies = [
 
 [[package]]
 name = "seda-writer"
-version = "0.1.0-preview.1"
+version = "0.1.0"
 dependencies = [
  "http 1.6.0",
  "maud",

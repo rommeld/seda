@@ -2,7 +2,7 @@
 
 ## Distribution and ownership
 
-Use `seda-web` for distribution and `seda` for the library target and import. This distinguishes the web framework without changing application imports. The preview declaration is `seda = { package = "seda-web", version = "=0.1.0-preview.1" }`.
+Use `seda-web` for distribution and `seda` for the library target and import. This distinguishes the web framework without changing application imports. The preview declaration is `seda = { package = "seda-web", version = "=0.1.0" }`.
 
 All four packages share that version. `seda-path`, `seda-writer` and `seda-macros` retain their dependency keys. Their Rust targets use underscores. Path and Writer are independent. Macros needs path. The facade needs all three. Keep board, chat and benchmarks private.
 
