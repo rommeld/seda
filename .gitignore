@@ -20,7 +20,7 @@
 !/benchmarks/live*.py
 !/docs/
 !/docs/decisions/
-!/docs/decisions/telemetry.md
+!/docs/decisions/*.md
 
 !/crates/
 !/crates/*/
@@ -34,6 +34,12 @@
 !/tests/ui/*.stderr
 
 !examples/
+!examples/board/
+!examples/board/Cargo.toml
+!examples/board/*.md
+!examples/board/*.py
+!examples/board/src/
+!examples/board/src/*
 !examples/chat/
 !examples/chat/src/**.rs
 !examples/chat/src/telemetry/

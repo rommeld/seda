@@ -8,6 +8,7 @@ use syn::{
 };
 
 struct Declaration {
+    facade: Ident,
     visibility: Visibility,
     name: Ident,
     method: Ident,
@@ -17,6 +18,8 @@ struct Declaration {
 
 impl Parse for Declaration {
     fn parse(input: ParseStream) -> syn::Result<Self> {
+        let facade = input.parse()?;
+        input.parse::<Token![,]>()?;
         let visibility = input.parse()?;
         let name = input.parse()?;
         input.parse::<Token![,]>()?;
@@ -27,6 +30,7 @@ impl Parse for Declaration {
         let fields = input.parse()?;
         input.parse::<Option<Token![,]>>()?;
         Ok(Self {
+            facade,
             visibility,
             name,
             method,
@@ -44,6 +48,7 @@ pub fn route(input: TokenStream) -> TokenStream {
 
 fn expand(declaration: Declaration) -> syn::Result<TokenStream> {
     let Declaration {
+        facade,
         visibility,
         name,
         method,
@@ -74,9 +79,9 @@ fn expand(declaration: Declaration) -> syn::Result<TokenStream> {
     Ok(quote! {
         #visibility struct #params #fields
 
-        #visibility static #name: ::std::sync::LazyLock<::seda::Route<#params>> =
+        #visibility static #name: ::std::sync::LazyLock<#facade::Route<#params>> =
             ::std::sync::LazyLock::new(|| {
-                ::seda::Route::new(::seda::Method::#method, #path, ::seda::Codec::<#params> {
+                #facade::Route::new(#facade::Method::#method, #path, #facade::Codec::<#params> {
                     decode: |_values| Some(#params {
                         #(#captures: _values.get(#indices)?.parse().ok()?,)*
                     }),

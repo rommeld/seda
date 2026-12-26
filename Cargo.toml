@@ -1,5 +1,5 @@
 [workspace]
-members = ["benchmarks", "crates/seda-macros", "crates/seda-path", "crates/seda-writer", "examples/chat"]
+members = ["benchmarks", "crates/seda-macros", "crates/seda-path", "crates/seda-writer", "examples/board", "examples/chat"]
 resolver = "3"
 
 [workspace.lints.clippy]

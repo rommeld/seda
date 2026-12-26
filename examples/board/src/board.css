@@ -1,0 +1,13 @@
+body { background:#f7f2e6; color:#201f19; margin:0; font:1rem/1.5 system-ui,sans-serif }
+main { max-width:42rem; margin:9vh auto; padding:0 1rem }
+header,output { font:bold .85rem monospace; text-transform:uppercase; letter-spacing:.08em }
+header { border-bottom:5px double; padding-bottom:1rem }
+h1 { font:bold clamp(2.5rem,10vw,5rem)/1 Georgia,serif; letter-spacing:-.06em; margin:2rem 0 1rem }
+output { display:block; color:#ad3118; padding-bottom:1.5rem }
+form { border-top:1px solid; display:flex; align-items:center; gap:1rem; padding:1rem 0 }
+form:last-child { border-bottom:1px solid }
+label { display:flex; align-items:center; flex:1; gap:.9rem; cursor:pointer }
+input { accent-color:#b83216; width:1.4rem; height:1.4rem; flex:none }
+label:has(:checked) { text-decoration:line-through; color:#655e52 }
+button { background:#201f19; color:white; padding:.75rem 1rem; border:none; cursor:pointer }
+.enhanced button { display:none }

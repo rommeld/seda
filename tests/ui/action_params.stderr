@@ -1,0 +1,17 @@
+error[E0308]: mismatched types
+ --> tests/ui/action_params.rs:7:24
+  |
+7 |     let _ = SET.action(&ShowParams { room: 42 });
+  |                 ------ ^^^^^^^^^^^^^^^^^^^^^^^^ expected `&SetParams`, found `&ShowParams`
+  |                 |
+  |                 arguments to this method are incorrect
+  |
+  = note: expected reference `&SetParams`
+             found reference `&ShowParams`
+note: method defined here
+ --> src/route.rs
+  |
+  | impl<P> Route<P> {
+...
+  |     pub fn action(&self, params: &P) -> Result<Action, PathError> {
+  |            ^^^^^^

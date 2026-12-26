@@ -6,10 +6,19 @@ use tokio::net::TcpListener;
 route!(SHOW, GET, "/rooms/{room}", { room: u64 });
 route!(LIVE, GET, "/rooms/{room}/live", { room: u64 });
 route!(STATS, GET, "/stats", {});
+route!(TASKS, GET, "/tasks", {});
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> anyhow::Result<()> {
     let mut builder = AppBuilder::new();
+    builder.route(&TASKS, |_, _| async {
+        Response::new(
+            tokio::runtime::Handle::current()
+                .metrics()
+                .num_alive_tasks()
+                .to_string(),
+        )
+    });
     let limits = LiveLimits::default();
     builder.writer_route(&SHOW, |_, params, writer| async move {
         writer.html(Html::trusted_markup(room(params.room))).await
