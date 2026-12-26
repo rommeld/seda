@@ -6,6 +6,18 @@ permissions:
   contents: read
 
 jobs:
+  deployment:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v7
+      - run: cargo test --locked -p seda-chat
+      - run: cargo build --locked --release -p seda-chat --features otlp
+      - run: uv run --directory examples/chat --locked playwright install --with-deps chromium
+      - run: uv run --project examples/chat --locked python examples/chat/tests/rehearse.py
+      - run: uv run --project examples/chat --locked python examples/chat/tests/failures.py
+
   chromium:
     runs-on: ubuntu-latest
     timeout-minutes: 20

@@ -11,7 +11,7 @@ mod supervisor;
 
 pub use ::http::Method;
 pub use app::{App, AppBuilder, BuildErrors, Endpoint, Next, ResponseBody};
-pub use http::serve;
+pub use http::{serve, serve_until};
 pub use route::{Action, Codec, Route};
 pub use seda_macros::route;
 pub use seda_path::{PathError, Prefix};

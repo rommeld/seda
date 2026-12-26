@@ -39,6 +39,8 @@ tower-layer = "0.3"
 tower-service = "0.3"
 
 [dev-dependencies]
+hyper = { version = "1", features = ["client", "http2"] }
+hyper-util = {version="0.1",features=["tokio"]}
 futures-util = { version = "0.3", default-features = false }
 seda-writer = { path = "../../crates/seda-writer" }
 tempfile = "3"

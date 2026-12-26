@@ -11,6 +11,58 @@ Upgrades preserve a customized or previously used Assistant. Room 43 only shows 
 Only the author can cancel a queued or streaming reply. Cancellation keeps saved text and stops local consumption, not necessarily remote processing or billing.
 Retry a failed or interrupted reply to reuse its original settings and history. Cancelled replies cannot be retried. Send a new message for fresh context.
 
+## Rehearse a single host
+
+Run these commands at the repository root with OpenSSL 3, Python 3.13 and an HTTP/2 build of curl:
+
+```sh
+cargo test --locked -p seda-chat
+cargo build --locked --release -p seda-chat --features otlp
+uv run --project examples/chat --locked playwright install chromium
+uv run --project examples/chat --locked python examples/chat/tests/rehearse.py
+uv run --project examples/chat --locked python examples/chat/tests/failures.py
+```
+
+The [rehearsal](tests/rehearse.py) starts a disposable loopback proxy and a single worker. Both hops use HTTP/1.1. The separate `h2_reset_releases_only_one_viewer` test uses direct HTTP/2. Do not expose the test proxy. Chromium ignores server certificate errors in these isolated contexts. The socket probe verifies the fixture CA.
+
+Keep the upstream on loopback. Set `SEDA_CHAT_ORIGIN` to the exact HTTPS origin without a trailing slash. Share a random 64-digit hexadecimal `SEDA_CHAT_PROXY_KEY` only with the proxy. The proxy must verify client certificates against a dedicated issuer. Replace incoming `X-Chat-Key` and `X-Chat-Principal` with the proxy key and verified certificate name. Only Alice, Bob and Eve map to fixture accounts. Preserve Origin and cookies. Never cache room responses. Disable compression and buffering for live responses. The upstream timeout is 40 seconds for a 15-second heartbeat.
+
+### Check the user experience
+
+1. Sign in as Alice and Bob in separate contexts. Open room 42. Wait for **Current** before sending a message. Eve must receive 404.
+2. Compare Bob's visible message with the same complete event on the socket. Run three sends per phase. Add 600 ms to live proxy writes in the middle phase. Every delayed sample must exceed the baseline maximum by 300 ms. Every recovery sample must fall below that threshold. Half the injected delay separates the fault from local jitter. This is not a production latency target.
+3. Upload a small file as Alice. Reload Bob's page to see the link. Verify a partial download. Reject a file over 1 MiB with 413. Check the private directory for leftover parts.
+4. Open Bob's second tab. Delete his membership without publishing a notice. Both tabs must show **Access lost** after the next access check. The saved URL must return 404. Only Alice should see the next message.
+5. Compare membership, messages, receipts, attempts, inputs and attachments with an isolated restore. The fixture removes its database, private directory and certificates on exit.
+
+The [failure test](tests/failures.py) emulates the trusted upstream with disposable credentials. It uses local model and collector stubs. Run it only on an isolated host. It checks startup rejection, graceful and abrupt restarts, explicit retry, idle connections and unread HTTP/1.1 and HTTP/2 responses. It also checks chat delivery during independent outages.
+
+Set `SEDA_CHAT_DASHBOARD=1` with `SEDA_TELEMETRY=local` or `otlp`. Read the JSON lines on standard error each second. Use `jq -c 'select(.dashboard) | .dashboard | del(.jobs)'` for HTTP and live delivery. Replace `.jobs` with `.http` for jobs and providers. The views share storage status, export freshness and loss counters. A null last success means no successful metric batch yet. Local mode does not export. The duration summaries accumulate until restart.
+
+The host operator owns the three fixture alarms. For latency, use the three-send windows above. Treat a missing delivery or a server enqueue increase of 100 ms as inconclusive. The capacity alarm fires when the queue reaches its limit and clears below it. Verify all admitted attempts complete once. The export alarm fires on new loss and clears on a successful metric batch without new loss. Require a fresh export within five seconds of recovery while readiness stays healthy. The fixture exports every 250 ms. Check the failure table before restarting a service.
+
+Set `SEDA_CHAT_USER_QUEUE`, `SEDA_CHAT_ROOM_QUEUE` and `SEDA_CHAT_PROVIDER_QUEUE` to limit queued attempts independently. Each accepts 1 through 16 and defaults to 16. The worker runs up to three attempts, at most two per room. Set `SEDA_CHAT_DRAIN_SECONDS` to 6 through 300. The default is 30. Five seconds are reserved for telemetry.
+
+### Diagnose and recover
+
+Check `/health/live` first. Then check `/health/ready` for storage access. Neither probe contacts the model or collector. Keep traffic off a host with failed readiness. An unexpected worker exit stops the server.
+
+| Symptom | First check | Recovery check |
+| --- | --- | --- |
+| One viewer disconnects | Compare active subscriptions and Writer permits. | A sibling request succeeds on the same connection. |
+| File denied | Check membership and the room association before checking the private root. | A member can read a range. A former member gets 404. |
+| Bob still sees updates | Check the membership commit and wait one heartbeat. | Both tabs discard the timeline. |
+| Reply interrupted | Check the saved partial text and previous worker exit. | Retry explicitly once. Check the linked attempt. |
+| Drain stalls | Check forced connections and remaining worker claims. | Send SIGTERM or Ctrl+C once. Allow 30 seconds including five for telemetry. Verify zero live resources. |
+| Browser update late | Compare server enqueue, socket receipt and visible time. | Restore streaming and rerun the matched probes. |
+| Agent unavailable or telemetry stale | Send without agents. Compare queue time with first text. Check collector reachability independently. | Restore one dependency at a time. Verify new deliveries and fresh samples. |
+
+For rollback, stop writes and wait for the worker to exit. Back up SQLite with `.backup`, not a copy of the active database file. Keep the matching private directory and binary. Restore to a new path and check `PRAGMA integrity_check` before starting one replacement. Never pair an old database with a newer WAL. Use an absolute, private `SEDA_CHAT_FILES` directory outside the asset tree. Without this setting the file routes are absent. After a crash, reconcile opaque names against `attachments.id` offline. Quarantine unreferenced files and staging directories before cleanup.
+
+Do not run overlapping workers. Recovery would mark active work interrupted. If startup fails, check the storage path, write permissions and migration state before retrying. Restore missing files from the matching backup. Do not substitute files from another room. Revocation prevents new dispatch but cannot recall history already sent.
+
+Before admitting external users, replace fixture identities with verified accounts. Restrict operator access and define retention and deletion schedules for transcripts, frozen prompts, files and backups. Test deletion after a restore. Keep remote dispatch disabled until every affected participant has consented to sharing room history.
+
 ## Test real replies
 
 Run one of these commands from `examples/chat`. Each runs Planner and Critic separately with a fresh database and two Chromium sessions per profile. CI skips both providers, even if you set the flags.

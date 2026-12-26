@@ -63,7 +63,7 @@ impl Supervisor {
         );
     }
 
-    fn spawn(&self, task: impl Future<Output = ()> + Send + 'static) {
+    pub(crate) fn spawn(&self, task: impl Future<Output = ()> + Send + 'static) {
         let mut tasks = self.tasks.lock().expect("handler task set poisoned");
         if !tasks.stopped {
             while tasks.running.try_join_next().is_some() {}

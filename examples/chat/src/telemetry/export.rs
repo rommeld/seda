@@ -24,9 +24,15 @@ struct CountedExporter(MetricExporter);
 
 impl PushMetricExporter for CountedExporter {
     async fn export(&self, metrics: &ResourceMetrics) -> OTelSdkResult {
-        self.0.export(metrics).await.inspect_err(|_| {
-            METRIC_FAILURES.fetch_add(1, Ordering::Relaxed);
-        })
+        self.0
+            .export(metrics)
+            .await
+            .inspect(|_| {
+                METRIC_BATCHES.fetch_add(1, Ordering::Relaxed);
+            })
+            .inspect_err(|_| {
+                METRIC_FAILURES.fetch_add(1, Ordering::Relaxed);
+            })
     }
 
     fn force_flush(&self) -> OTelSdkResult {
@@ -206,6 +212,15 @@ impl Providers {
     }
 }
 static METRIC_FAILURES: AtomicU64 = AtomicU64::new(0);
+static METRIC_BATCHES: AtomicU64 = AtomicU64::new(0);
+pub(super) fn progress() -> (u64, u64) {
+    (
+        METRIC_BATCHES.load(Ordering::Relaxed),
+        METRIC_FAILURES.load(Ordering::Relaxed)
+            + TRACE_FAILURES.load(Ordering::Relaxed)
+            + QUEUE_SIGNALS.load(Ordering::Relaxed),
+    )
+}
 static TRACE_FAILURES: AtomicU64 = AtomicU64::new(0);
 static QUEUE_SIGNALS: AtomicU64 = AtomicU64::new(0);
 pub struct Loss;

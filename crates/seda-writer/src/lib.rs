@@ -11,7 +11,10 @@
 
 use std::{
     future::poll_fn,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     task::{Context, Poll, ready},
     time::Instant,
 };
@@ -172,6 +175,18 @@ impl Writer {
         self.reply(status, "text/html; charset=utf-8", html.into_string())
     }
 
+    /// Serialize before handing off headers. Do not expose serializer diagnostics.
+    pub async fn json(
+        self,
+        status: StatusCode,
+        value: impl serde::Serialize,
+    ) -> Result<(), WriteError> {
+        match serde_json::to_string(&value) {
+            Ok(text) => self.reply(status, "application/json", text),
+            Err(_) => Err(self.reject(WriteError::Public(StatusCode::INTERNAL_SERVER_ERROR))),
+        }
+    }
+
     /// Hand off a complete plain-text reply of at most 1 MiB.
     pub async fn text(self, status: StatusCode, text: String) -> Result<(), WriteError> {
         self.reply(status, "text/plain; charset=utf-8", text)
@@ -214,12 +229,14 @@ impl Writer {
             return Err(self.reject(WriteError::Busy));
         };
         let (tx, rx) = mpsc::channel(QUEUE_FRAMES);
+        let discarded = Arc::new(AtomicBool::new(false));
         let (finish, finished) = oneshot::channel();
         let started = Instant::now();
         self.commit(
             StatusCode::OK,
             "text/event-stream",
             Body::Events(Events(Some(Queue {
+                discarded: discarded.clone(),
                 started,
                 outcome: "disconnect",
                 rx,
@@ -228,6 +245,7 @@ impl Writer {
             Commit::Live(finished),
         )?;
         Ok(Stream {
+            discarded,
             first: Some(started),
             tx: Some(tx),
             finish,
@@ -290,6 +308,7 @@ enum Frame {
 
 /// Each queue holds at most four frames and 16 KiB, including SSE framing.
 pub struct Stream {
+    discarded: Arc<AtomicBool>,
     first: Option<Instant>,
     tx: Option<mpsc::Sender<Frame>>,
     finish: oneshot::Sender<()>,
@@ -314,6 +333,19 @@ impl Drop for Wait {
 }
 
 impl Stream {
+    pub fn discard_pending(&mut self) -> bool {
+        if self
+            .tx
+            .as_ref()
+            .is_some_and(|tx| tx.capacity() == tx.max_capacity())
+        {
+            return false;
+        }
+        self.discarded.store(true, Ordering::Release);
+        self.tx.take();
+        true
+    }
+
     fn queued(&mut self, attempt: &mut Attempt, kind: &'static str) {
         attempt.0 = true;
         tracing::info!(target:"seda.metrics",metric="seda.writer.events",kind,count=1_u64);
@@ -442,6 +474,7 @@ pub struct Events(Option<Queue>);
 
 #[derive(Debug)]
 struct Queue {
+    discarded: Arc<AtomicBool>,
     started: Instant,
     outcome: &'static str,
     rx: mpsc::Receiver<Frame>,
@@ -489,6 +522,14 @@ impl Events {
     }
 
     fn decode(&mut self, frame: Option<Frame>) -> Result<Option<String>, IncompleteStream> {
+        if self
+            .0
+            .as_ref()
+            .is_some_and(|q| q.discarded.load(Ordering::Acquire))
+        {
+            self.0.take();
+            return Err(IncompleteStream);
+        }
         if let Some(Frame::Data(bytes, _charge)) = frame {
             return Ok(Some(bytes));
         }

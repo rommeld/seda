@@ -104,11 +104,14 @@ pub type Result<T> = std::result::Result<T, Failure>;
 type Sender = mpsc::Sender<String>;
 
 impl Provider {
-    pub fn configured(_repo: &crate::Repository) -> anyhow::Result<Self> {
+    pub fn configured() -> anyhow::Result<Self> {
         match std::env::var("SEDA_CHAT_PROVIDER").as_deref() {
             Err(std::env::VarError::NotPresent) | Ok("fake") => Ok(Self::Fake(Default::default())),
             #[cfg(feature = "browser-tests")]
-            Ok("gated") => Ok(Self::Fake(_repo.fake.clone())),
+            Ok("gated") if cfg!(debug_assertions) => Ok(Self::Fake(Arc::new(Fake {
+                gated: true,
+                ..Default::default()
+            }))),
             Ok("ollama") => {
                 let address: SocketAddr = std::env::var("SEDA_OLLAMA_ADDR")
                     .unwrap_or_else(|_| "127.0.0.1:11434".into())

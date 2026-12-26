@@ -146,6 +146,7 @@ def test_native_siblings(page):
     page.goto("/rooms/42")
     ask(page)
     page.locator("#message-42-3 button").click()
+    expect(page.locator("#message-42-3 span")).to_have_text("Cancelled")
     page.reload()
     expect(page.locator("#message-42-3 span")).to_have_text("Cancelled")
     expect(page.locator("#message-42-4 strong")).to_have_text("Critic")

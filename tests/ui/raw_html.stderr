@@ -1,6 +1,7 @@
 error[E0308]: mismatched types
  --> tests/ui/raw_html.rs:4:25
   |
+3 | async fn reply(writer: Writer, untrusted: String) {
 4 |     let _ = writer.html(untrusted).await;
   |                    ---- ^^^^^^^^^ expected `Html`, found `String`
   |                    |

@@ -28,6 +28,133 @@ const SEND: &str = "/rooms/42/messages";
 const LIVE: &str = "/rooms/42/live";
 const LIMIT: Duration = Duration::from_secs(5);
 
+#[tokio::test]
+async fn h2_stalled_window_keeps_sibling_usable_and_releases_permits() {
+    use http_body_util::{BodyExt, Empty};
+    use hyper_util::rt::{TokioExecutor, TokioIo};
+    timeout(Duration::from_secs(10), async {
+        let (_file, repo) = database().await;
+        for i in 0..24 {
+            let key = format!("{i:032x}");
+            let text = "x".repeat(4000);
+            repo.send(&crate::SendMessage::validate(42, 1, &key, &text, vec![]).unwrap())
+                .await
+                .unwrap();
+        }
+        let limits = seda::LiveLimits::default();
+        let server = Server::with_limits(repo.clone(), limits.clone()).await;
+        let cookie = server.login(1).await;
+        let socket = TcpStream::connect(server.addr).await.unwrap();
+        let (mut client, connection) =
+            hyper::client::conn::http2::Builder::new(TokioExecutor::new())
+                .initial_stream_window_size(1024)
+                .handshake(TokioIo::new(socket))
+                .await
+                .unwrap();
+        let driver = tokio::spawn(connection);
+        let get = |path: &str| {
+            Request::get(format!("http://{}{path}", server.addr))
+                .header("cookie", &cookie)
+                .body(Empty::<hyper::body::Bytes>::new())
+                .unwrap()
+        };
+        let stalled = client.send_request(get(LIVE)).await.unwrap();
+        while limits.stats().bytes < 16384 {
+            tokio::task::yield_now().await;
+        }
+        for _ in 0..2 {
+            let probe = client.send_request(get("/health/ready")).await.unwrap();
+            assert_eq!(probe.status(), 200);
+            probe.collect().await.unwrap();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        while limits.stats().slow_sends == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(limits.stats().peak_bytes, 16384);
+        drop(stalled);
+        while limits.stats().active_streams != 0 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!((repo.subscribers(42), limits.stats().bytes), (0, 0));
+        assert_eq!(
+            client
+                .send_request(get("/health/live"))
+                .await
+                .unwrap()
+                .status(),
+            200
+        );
+        drop(client);
+        server.close().await;
+        let _ = driver.await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn h2_reset_releases_only_one_viewer() {
+    use http_body_util::{BodyExt, Empty};
+    use hyper_util::rt::{TokioExecutor, TokioIo};
+    timeout(LIMIT, async {
+        let (_file, repo) = database().await;
+        let limits = seda::LiveLimits::default();
+        let s = Server::with_limits(repo.clone(), limits.clone()).await;
+        let cookie = s.login(1).await;
+        let socket = TcpStream::connect(s.addr).await.unwrap();
+        let (mut client, connection) =
+            hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(socket))
+                .await
+                .unwrap();
+        let driver = tokio::spawn(connection);
+        let get = |path: &str| {
+            Request::get(format!("http://{}{path}", s.addr))
+                .header("cookie", &cookie)
+                .body(Empty::<hyper::body::Bytes>::new())
+                .unwrap()
+        };
+        let first = client.send_request(get(LIVE)).await.unwrap();
+        assert_eq!(first.version(), http::Version::HTTP_2);
+        let mut healthy = client.send_request(get(LIVE)).await.unwrap().into_body();
+        healthy.frame().await.unwrap().unwrap();
+        assert_eq!(repo.subscribers(42), 2);
+        let sibling = client.send_request(get(SHOW));
+        drop(first);
+        let page = sibling.await.unwrap();
+        assert_eq!(page.status(), 200);
+        page.collect().await.unwrap();
+        while repo.subscribers(42) != 1 {
+            tokio::task::yield_now().await;
+        }
+        let probe = client.send_request(get("/health/ready")).await.unwrap();
+        assert_eq!(probe.headers()["content-type"], "application/json");
+        assert_eq!(probe.headers()["cache-control"], "no-store");
+        assert_eq!(
+            probe.collect().await.unwrap().to_bytes(),
+            r#"{"ready":true}"#
+        );
+        let page = s.room(&cookie).await;
+        s.submit(&cookie, &page.form("survivor")).await.redirect();
+        let mut received = Vec::new();
+        while !String::from_utf8_lossy(&received).contains("survivor") {
+            received.extend(healthy.frame().await.unwrap().unwrap().into_data().unwrap());
+        }
+        drop(healthy);
+        drop(client);
+        s.close().await;
+        let _ = driver.await;
+        assert_eq!(repo.subscribers(42), 0);
+        let stats = limits.stats();
+        assert_eq!(
+            (stats.bytes, stats.active_producers, stats.active_streams),
+            (0, 0, 0)
+        );
+    })
+    .await
+    .unwrap();
+}
+
 struct Server {
     addr: SocketAddr,
     stop: oneshot::Sender<()>,
@@ -68,16 +195,15 @@ impl Server {
     }
 
     async fn with_limits(repo: Repository, limits: seda::LiveLimits) -> Self {
+        Self::with_app(build_chat(repo, limits).unwrap()).await
+    }
+    async fn with_app(app: seda::App) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let (stop, stopped) = oneshot::channel();
-        let task = tokio::spawn(seda::serve(
-            listener,
-            request_id::Layer.layer(build_chat(repo, limits).unwrap()),
-            async {
-                let _ = stopped.await;
-            },
-        ));
+        let task = tokio::spawn(seda::serve(listener, request_id::Layer.layer(app), async {
+            let _ = stopped.await;
+        }));
         Self { addr, stop, task }
     }
     async fn close(self) {
@@ -142,6 +268,113 @@ impl Server {
         )
         .await
     }
+}
+
+#[tokio::test]
+async fn upload_abort_revocation_and_storage_failure_leave_no_files() {
+    let (_file, repo) = database().await;
+    let root = tempfile::tempdir().unwrap();
+    let config = crate::deployment::Config {
+        root: Some(root.path().to_owned()),
+        ..Default::default()
+    };
+    let app = crate::configured_chat(
+        repo.clone(),
+        Default::default(),
+        config,
+        tokio::sync::watch::channel(false).1,
+    )
+    .unwrap();
+    let server = Server::with_app(app).await;
+    let cookie = server.login(2).await;
+    let csrf = server.room(&cookie).await.field("csrf");
+    let dir = root.path();
+    let staged = |present: bool| async move {
+        timeout(LIMIT, async {
+            while dir.read_dir().unwrap().next().is_some() != present {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+    };
+    for mode in ["abort", "metadata", "revoke"] {
+        let body = format!(
+            "--x\r\nContent-Disposition: form-data; name=\"csrf\"\r\n\r\n{csrf}\r\n--x\r\nContent-Disposition: form-data; name=\"submission_key\"\r\n\r\n{}\r\n--x\r\nContent-Disposition: form-data; name=\"file\"; filename=\"sample\"\r\n\r\n{}",
+            crate::session::token(),
+            "x".repeat(9000)
+        );
+        let mut socket = TcpStream::connect(server.addr).await.unwrap();
+        socket.write_all(format!("POST /rooms/42/files HTTP/1.1\r\nHost: {}\r\nCookie: {cookie}\r\nConnection: close\r\nTransfer-Encoding: chunked\r\nContent-Type: multipart/form-data; boundary=x\r\n\r\n{:x}\r\n{body}\r\n",server.addr,body.len()).as_bytes()).await.unwrap();
+        staged(true).await;
+        if mode == "abort" {
+            drop(socket);
+        } else {
+            let sql = if mode == "metadata" {
+                "CREATE TRIGGER reject_upload BEFORE INSERT ON attachments BEGIN SELECT RAISE(ABORT,'fixture'); END"
+            } else {
+                "DELETE FROM members WHERE human=2 AND room=42"
+            };
+            sqlx::query(sql).execute(&repo.pool).await.unwrap();
+            socket
+                .write_all(b"9\r\n\r\n--x--\r\n\r\n0\r\n\r\n")
+                .await
+                .unwrap();
+            let reply = read(socket).await;
+            assert_eq!(reply.status, if mode == "metadata" { 500 } else { 404 });
+        }
+        staged(false).await;
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM attachments")
+                .fetch_one(&repo.pool)
+                .await
+                .unwrap(),
+            0
+        );
+    }
+    server.close().await;
+}
+
+#[tokio::test]
+async fn json_failure_is_a_safe_error_before_commit() {
+    let (mut head, writer) = seda_writer::short_exchange();
+    let invalid = std::collections::BTreeMap::from([((1, 2), "private")]);
+    let error = seda::WriteError::Public(http::StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(
+        writer.json(http::StatusCode::CREATED, invalid).await,
+        Err(error)
+    );
+    assert_eq!(
+        head.wait().await.unwrap_err(),
+        seda_writer::HandoffError::Failed(error)
+    );
+}
+
+#[tokio::test]
+async fn readiness_tracks_storage_and_shutdown_without_breaking_liveness() {
+    let (_file, repo) = database().await;
+    let (stop, shutdown) = tokio::sync::watch::channel(false);
+    let app = crate::configured_chat(
+        repo.clone(),
+        Default::default(),
+        Default::default(),
+        shutdown,
+    )
+    .unwrap();
+    let server = Server::with_app(app).await;
+    for (draining, status) in [(false, 200), (true, 503), (false, 200)] {
+        stop.send_replace(draining);
+        assert_eq!(
+            server.exchange("/health/ready", "", None).await.status,
+            status
+        );
+    }
+    repo.pool.close().await;
+    let ready = server.exchange("/health/ready", "", None).await;
+    assert_eq!(ready.status, 503);
+    assert_eq!(ready.body, r#"{"ready":false}"#);
+    assert_eq!(server.exchange("/health/live", "", None).await.status, 200);
+    server.close().await;
 }
 
 async fn read(mut socket: TcpStream) -> Reply {
@@ -235,6 +468,74 @@ impl EventStream {
 }
 
 #[tokio::test]
+async fn revocation_discards_unread_frames_while_producer_is_blocked() {
+    use crate::{Rooms, live, session::Sessions};
+    use http_body_util::BodyExt;
+    timeout(LIMIT, async {
+        let (_file, repo) = database().await;
+        for i in 0..8 {
+            let key = format!("{i:032x}");
+            let text = "x".repeat(4000);
+            repo.send(&crate::SendMessage::validate(42, 1, &key, &text, vec![]).unwrap())
+                .await
+                .unwrap();
+        }
+        let sessions = Sessions::default();
+        let login = sessions.login(&http::HeaderMap::new(), 2);
+        let rooms = Rooms {
+            repository: repo.clone(),
+            sessions,
+            client: std::sync::Arc::new(live::Client {
+                stylesheet: String::new(),
+                import_map: String::new(),
+                url: String::new(),
+            }),
+        };
+        let limits = seda::LiveLimits::default();
+        let mut builder = seda::AppBuilder::<()>::new();
+        builder.writer_live(
+            &live::LIVE,
+            limits.clone(),
+            move |req, p, writer| live::subscribe(rooms.clone(), req, p.room, writer),
+            |_| Response::new(()),
+        );
+        let app = builder.build().unwrap();
+        let mut body = app
+            .dispatch(
+                Request::get(LIVE)
+                    .header("cookie", login.split(';').next().unwrap())
+                    .body(())
+                    .unwrap(),
+            )
+            .await
+            .into_body();
+        while limits.stats().bytes < 16384 {
+            tokio::task::yield_now().await;
+        }
+        sqlx::query("DELETE FROM members WHERE human=2 AND room=42")
+            .execute(&repo.pool)
+            .await
+            .unwrap();
+        while repo.subscribers(42) > 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(body.frame().await.unwrap().is_err());
+        let stats = limits.stats();
+        assert_eq!(
+            (
+                stats.bytes,
+                stats.frames,
+                stats.active_streams,
+                stats.slow_sends
+            ),
+            (0, 0, 0, 0)
+        );
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn unpolled_body_does_not_hold_a_transaction_or_block_a_healthy_viewer() {
     let metrics = crate::telemetry::tests::test_metrics();
     use crate::{Rooms, live, session::Sessions};
@@ -250,6 +551,7 @@ async fn unpolled_body_does_not_hold_a_transaction_or_block_a_healthy_viewer() {
             repository: repo.clone(),
             sessions,
             client: Arc::new(live::Client {
+                stylesheet: String::new(),
                 import_map: String::new(),
                 url: String::new(),
             }),
@@ -602,6 +904,9 @@ async fn live_denial_and_head_never_subscribe_and_revocation_ends_the_stream() {
     assert_eq!(head.headers["content-type"], "text/event-stream");
     assert!(head.body.is_empty());
     for cookie in [&eve, ""] {
+        let head = read(server.request_with("HEAD", LIVE, cookie, None, "").await).await;
+        assert_eq!(head.status, 204);
+        assert!(!head.headers.contains_key("content-type"));
         let denied = server.exchange(LIVE, cookie, None).await;
         assert_eq!(denied.status, 204);
         assert!(denied.body.is_empty());
@@ -641,7 +946,8 @@ fn assert_room_markup(reply: &Reply) {
             "#room-42 > #composer[method=POST][action='/rooms/42/messages']",
             1,
         ),
-        ("#room-42 > div > #connection", 1),
+        ("#room-42 .heading #connection", 1),
+        ("head > link[rel=stylesheet][href^='/assets/']", 1),
         (
             "#timeline form, #timeline script, #timeline input, #timeline [data-init]",
             0,
@@ -671,7 +977,13 @@ async fn concurrent_native_submissions_and_profile_refresh() {
     assert_ne!(first.field("csrf"), first.field("submission_key"));
     assert!(first.body.contains("agent_id"));
     assert!(!first.body.contains("name=\"author"));
-    let form = first.form("hello&author=Bob&human=2");
+    assert_eq!(
+        s.submit(&alice, &first.form("hello&author=Bob&human=2"))
+            .await
+            .status,
+        400
+    );
+    let form = first.form("hello");
     let (a, b) = tokio::join!(s.submit(&alice, &form), s.submit(&alice, &form));
     a.redirect();
     b.redirect();
@@ -841,7 +1153,17 @@ async fn rejected_forms_never_allocate() {
     let body = page.form("hi");
     let list = s.exchange("/rooms", &eve, None).await;
     assert_eq!(list.status, 200);
-    assert!(!list.body.contains("42"));
+    let dom = Html::parse_document(&list.body);
+    assert!(
+        dom.select(&Selector::parse("a[href^='/rooms/']").unwrap())
+            .next()
+            .is_none()
+    );
+    assert!(
+        !dom.root_element()
+            .text()
+            .any(|text| text.contains("Room 42"))
+    );
     assert_eq!(s.room(&eve).await.status, 404);
     assert_eq!(s.submit(&eve, &body).await.status, 404);
     for cookie in ["", "chat=invalid"] {

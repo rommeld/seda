@@ -260,10 +260,16 @@ impl Repository {
     }
 }
 
-pub async fn run(
+#[cfg(test)]
+pub async fn run(repo: Repository, provider: Provider, stop: watch::Receiver<bool>) -> Result<()> {
+    start(repo, provider, stop, None).await
+}
+
+pub async fn start(
     repo: Repository,
     provider: Provider,
     mut stop: watch::Receiver<bool>,
+    mut ready: Option<oneshot::Sender<()>>,
 ) -> Result<()> {
     let mut wake = repo.wake.subscribe();
     let mut tasks = tokio::task::JoinSet::new();
@@ -274,6 +280,12 @@ pub async fn run(
         let queued=sqlx::query_as::<_,Job>(
             "SELECT room,output FROM runs WHERE status='queued' ORDER BY enqueued_ms,room,output LIMIT 16",
         ).fetch_all(&repo.pool).await?;
+        if let Some(ready) = ready.take() {
+            let _ = ready.send(());
+        }
+        tracing::info!(target:"seda.metrics",metric="chat.agent.queue.capacity",value=repo.budgets.provider as f64);
+        tracing::info!(target:"seda.metrics",metric="chat.agent.queue.depth",value=queued.len() as f64);
+        tracing::info!(target:"seda.metrics",metric="chat.agent.active",value=tasks.len() as f64);
         let Some((permit, mut cancel)) = queued.into_iter().find_map(|job| repo.slots.reserve(job))
         else {
             #[cfg(test)]
@@ -332,12 +344,20 @@ async fn generate(
     text: &mut String,
     stop: &mut watch::Receiver<bool>,
 ) -> Result<(), Failure> {
-    let (tx, mut rx) = mpsc::channel(4);
-    let stream = provider.stream(prompt, tx);
-    tokio::pin!(stream);
     let start = Instant::now();
     #[cfg(feature = "browser-tests")]
     crate::browser::delay("provider").await;
+    let authorized=sqlx::query("SELECT 1 FROM runs JOIN members USING(room,human) JOIN agents ON agents.room=runs.room AND agents.id=runs.agent WHERE runs.room=? AND output=? AND status='running' AND enabled=1")
+        .bind(job.room).bind(job.output).fetch_optional(&repo.pool).await.map_err(|_|Failure::Interrupted)?;
+    if authorized.is_none() {
+        return Err(Failure::Denied);
+    }
+    if *stop.borrow() {
+        return Err(Failure::Interrupted);
+    }
+    let (tx, mut rx) = mpsc::channel(4);
+    let stream = provider.stream(prompt, tx);
+    tokio::pin!(stream);
     let timeout = tokio::time::sleep(Duration::from_secs(90));
     tokio::pin!(timeout);
     let mut flush = None;

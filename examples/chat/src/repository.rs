@@ -17,6 +17,7 @@ fn subject(room: i64) -> String {
 
 #[derive(Clone)]
 pub struct Repository {
+    pub budgets: Budgets,
     pub wake: tokio::sync::watch::Sender<Option<()>>,
     pub slots: std::sync::Arc<Slots>,
     #[cfg(feature = "browser-tests")]
@@ -103,6 +104,42 @@ async fn member(db: &mut SqliteConnection, room: i64, human: i64) -> Result<(), 
     Ok(())
 }
 
+#[derive(Clone, Copy)]
+pub struct Budgets {
+    pub user: i64,
+    pub room: i64,
+    pub provider: i64,
+}
+
+impl Default for Budgets {
+    fn default() -> Self {
+        Self {
+            user: 16,
+            room: 16,
+            provider: 16,
+        }
+    }
+}
+
+impl Budgets {
+    async fn admit(
+        self,
+        db: &mut SqliteConnection,
+        room: i64,
+        human: i64,
+        count: i64,
+    ) -> Result<(), Error> {
+        let (all,local,personal):(i64,i64,i64)=sqlx::query_as("SELECT count(*),count(*) FILTER(WHERE room=?),count(*) FILTER(WHERE human=?) FROM runs WHERE status='queued'")
+            .bind(room).bind(human).fetch_one(db).await?;
+        if all + count > self.provider || local + count > self.room || personal + count > self.user
+        {
+            tracing::info!(target:"seda.metrics",metric="chat.agent.refused",kind="capacity",count=1_u64);
+            return Err(Error::Agent);
+        }
+        Ok(())
+    }
+}
+
 impl Repository {
     pub async fn open(path: &Path) -> anyhow::Result<Self> {
         let options = SqliteConnectOptions::new()
@@ -114,6 +151,7 @@ impl Repository {
         let pool = SqlitePool::connect_with(options).await?;
         sqlx::migrate!().run(&pool).await?;
         Ok(Self {
+            budgets: Default::default(),
             wake: tokio::sync::watch::channel(None).0,
             slots: Default::default(),
             #[cfg(feature = "browser-tests")]
@@ -247,6 +285,11 @@ impl Repository {
                 Err(Error::Conflict)
             };
         }
+        if !cmd.targets().is_empty() {
+            self.budgets
+                .admit(&mut tx, cmd.room, cmd.human, cmd.targets().len() as i64)
+                .await?;
+        }
         let mutation = Timer::new("chat.mutation.duration", "write");
         let count = 1 + cmd.targets().len() as i64;
         let accepted: Accepted = sqlx::query_as(
@@ -353,8 +396,7 @@ async fn reserve(
 ) -> Result<(), Error> {
     let result = sqlx::query(
         "INSERT INTO messages(room,sequence,agent,body,state)
-        SELECT room,?,id,'','Queued' FROM agents WHERE room=? AND id=? AND enabled=1
-        AND (SELECT count(*) FROM runs WHERE status='queued') < 16",
+        SELECT room,?,id,'','Queued' FROM agents WHERE room=? AND id=? AND enabled=1",
     )
     .bind(output)
     .bind(cmd.room)
@@ -387,6 +429,28 @@ async fn reserve(
     .execute(db)
     .await?;
     Ok(())
+}
+
+#[tokio::test]
+async fn scoped_queue_limits_do_not_split_siblings_or_block_humans() {
+    use crate::storage_tests::database;
+    let (_file, mut repo) = database().await;
+    repo.budgets.user = 1;
+    let pair = SendMessage::validate(42, 1, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "ask", vec![8, 9])
+        .unwrap();
+    assert!(matches!(repo.send(&pair).await, Err(Error::Agent)));
+    let one =
+        SendMessage::validate(42, 1, "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "ask", vec![8]).unwrap();
+    assert_eq!(repo.send(&one).await.unwrap().sequence, 2);
+    repo.budgets.room = 1;
+    let bob =
+        SendMessage::validate(42, 2, "cccccccccccccccccccccccccccccccc", "ask", vec![8]).unwrap();
+    assert!(matches!(repo.send(&bob).await, Err(Error::Agent)));
+    let human =
+        SendMessage::validate(42, 2, "dddddddddddddddddddddddddddddddd", "hello", vec![]).unwrap();
+    assert_eq!(repo.send(&human).await.unwrap().sequence, 4);
+    repo.budgets.room = 2;
+    assert_eq!(repo.send(&bob).await.unwrap().sequence, 5);
 }
 
 #[tokio::test]

@@ -33,6 +33,15 @@ pub struct Uploads {
 }
 
 impl Uploads {
+    /// Link a staged part into a trusted directory on the same filesystem.
+    /// Never replaces an existing destination. The caller owns cleanup of the link.
+    pub fn link(&self, index: usize, destination: &Path) -> std::io::Result<()> {
+        if index >= self.parts.len() {
+            return Err(std::io::ErrorKind::NotFound.into());
+        }
+        std::fs::hard_link(self.dir.path().join(index.to_string()), destination)
+    }
+
     pub fn parts(&self) -> &[Part] {
         &self.parts
     }

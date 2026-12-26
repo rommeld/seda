@@ -111,7 +111,7 @@ impl Visit for Sample {
     }
 }
 
-#[derive(Default, serde::Serialize)]
+#[derive(Clone, Default, serde::Serialize)]
 struct Summary {
     n: u64,
     sum: f64,
@@ -228,6 +228,57 @@ fn allowed(m: &tracing::Metadata<'_>) -> bool {
     )
 }
 impl Telemetry {
+    pub fn monitor(
+        &self,
+        pool: sqlx::SqlitePool,
+        capacity: i64,
+        mut stop: tokio::sync::watch::Receiver<bool>,
+    ) -> tokio::task::JoinHandle<()> {
+        let totals = self.metrics.totals.clone();
+        let mut output = self.output.clone();
+        let limits = self.limits.clone();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(std::time::Duration::from_secs(1));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut previous = (0, 0);
+            let mut export_alarm = false;
+            let mut last_success = None;
+            loop {
+                tokio::select! { _=stop.changed()=>break,_=tick.tick()=>() }
+                let query=sqlx::query_as::<_,(i64,i64,i64)>("SELECT count(*) FILTER(WHERE status='queued'),count(*) FILTER(WHERE status='running'),coalesce(unixepoch()-min(enqueued_ms) FILTER(WHERE status='queued')/1000,0) FROM runs WHERE status IN ('queued','running')").fetch_one(&pool);
+                let state = tokio::time::timeout(std::time::Duration::from_millis(500), query)
+                    .await
+                    .ok()
+                    .and_then(Result::ok);
+                #[cfg(feature = "otlp")]
+                let current = export::progress();
+                #[cfg(not(feature = "otlp"))]
+                let current = (0_u64, 0_u64);
+                if current.0 > previous.0 {
+                    last_success = Some(Instant::now());
+                    export_alarm = false;
+                }
+                if current.1 > previous.1 {
+                    export_alarm = true;
+                }
+                previous = current;
+                let (jobs, http): (BTreeMap<_, _>, BTreeMap<_, _>) = totals
+                    .lock()
+                    .expect("metrics")
+                    .clone()
+                    .into_iter()
+                    .partition(|(key, _)| key.starts_with("chat.agent."));
+                let stats = limits.stats();
+                let report = serde_json::json!({"dashboard":{
+                    "storage_ok":state.is_some(),"queue_depth":state.map(|s|s.0),"running":state.map(|s|s.1),"queue_age_seconds":state.map(|s|s.2),"capacity":capacity,
+                    "capacity_alarm":state.map(|s|s.0>=capacity),"export_alarm":export_alarm,"export_loss":current.1,"metric_batches":current.0,"last_success_seconds":last_success.map(|t|t.elapsed().as_secs_f64()),
+                    "streams":stats.active_streams,"slow_sends":stats.slow_sends,"diagnostics_dropped":output.error_counter().dropped_lines(),"http":http,"jobs":jobs
+                }});
+                let _ = writeln!(output, "{report}");
+            }
+        })
+    }
+
     pub fn shutdown(mut self) {
         let s = self.limits.stats();
         let relay = self.changes.stats();

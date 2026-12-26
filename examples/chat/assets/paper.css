@@ -1,0 +1,143 @@
+:root {
+    --ink: #201f19;
+    --paper: #f7f2e6;
+    --muted: #665f53;
+    --red: #b83216;
+    --rule: #c9c1ae;
+    --serif: Georgia, 'Times New Roman', serif;
+    --label: 600 .73rem/1.45 'Courier New', monospace;
+    color: var(--ink);
+    background: var(--paper);
+    font: 100%/1.5 system-ui, sans-serif;
+}
+* { box-sizing: border-box }
+body { max-width: 76rem; margin: auto; padding: 0 clamp(1rem, 5vw, 4rem) 3rem }
+a { color: inherit; text-underline-offset: .22em }
+a:hover { color: var(--red) }
+button, input, textarea { font: inherit; color: inherit }
+button, input[type=file]::file-selector-button {
+    cursor: pointer;
+    background: var(--ink);
+    color: white;
+    font: var(--label);
+    letter-spacing: .06em;
+    border: 0;
+    border-radius: 2px;
+    padding: .8rem 1rem;
+}
+button:hover { background: var(--red) }
+button:disabled { cursor: wait; opacity: .65 }
+:focus-visible { outline: 3px solid #16626b; outline-offset: 3px }
+header, .heading {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 1rem;
+}
+header { border-bottom: 5px double; padding: 1.15rem 0 .85rem }
+.brand { font: bold italic 2.8rem/.95 var(--serif); letter-spacing: -.08em }
+.brand em { color: var(--red) }
+header :is(span,a), aside span, #connection, #composer > label, legend {
+    font: var(--label);
+    text-transform: uppercase;
+    letter-spacing: .11em;
+}
+header a { text-decoration: none; padding: .6rem 0 }
+main {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 2.5fr);
+    gap: clamp(2rem, 6vw, 5rem);
+    margin-top: clamp(2rem, 5vh, 4rem);
+}
+aside { text-align: center; align-self: start; padding-top: .5rem }
+aside span { display: flex; align-items: center; gap: .75rem; color: var(--red) }
+aside span::before, aside span::after { content: ''; height: 1px; background: currentColor; flex: 1 }
+aside svg { width: 100%; display: block; margin-top: 1rem }
+aside i, .intro { font: italic 1.15rem/1.4 var(--serif); color: var(--muted) }
+h1 { margin: 0; font: bold clamp(2.75rem, 6vw, 5rem)/1 var(--serif); letter-spacing: -.065em }
+.intro { margin: .75rem 0 2.5rem; font-size: 1.4rem }
+.directory { padding: 0; list-style: none; counter-reset: entry; border-top: 2px solid }
+.directory :is(button,a) {
+    display: flex;
+    align-items: center;
+    background: none;
+    border-bottom: 1px solid var(--rule);
+    border-radius: 0;
+    color: inherit;
+    text-decoration: none;
+    counter-increment: entry;
+    width: 100%;
+    font: bold 2rem/1.3 var(--serif);
+    letter-spacing: -.04em;
+    padding: 1.15rem .25rem;
+    gap: 1.5rem;
+}
+.directory :is(button,a)::before { content: counter(entry, decimal-leading-zero) / ''; color: var(--red); font: var(--label) }
+.directory :is(button,a)::after { content: '↗' / ''; margin-left: auto; font: 1.6rem system-ui; color: var(--red) }
+.directory :is(button,a):hover { color: var(--red); background: #ede6d7 }
+.heading { padding-bottom: 1.2rem; border-bottom: 2px solid }
+.heading > div { text-align: right }
+#connection:not(:empty) { display: inline-block; color: var(--red) }
+#connection:not(:empty)::before { content: ''; display: inline-block; width: .55rem; height: .55rem; background: currentColor; border-radius: 50%; margin-right: .55rem }
+#announcements:not(:empty) { color: var(--muted); font: italic 1rem var(--serif); margin-top: .6rem }
+#timeline { list-style: none; margin: 0; padding: 0; min-height: clamp(9rem, 25vh, 17rem); overflow-wrap: anywhere }
+#timeline li {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    align-items: baseline;
+    column-gap: .5rem;
+    padding: 1rem .25rem;
+    border-bottom: 1px solid var(--rule);
+}
+#timeline li:last-child { border: 0 }
+#timeline strong { font: bold 1.28rem var(--serif); letter-spacing: -.025em }
+#timeline p { grid-column: 1/-1; margin: .45rem 0; line-height: 1.6 }
+#timeline small, #timeline span, #request-id { font: .78rem/1.45 'Courier New', monospace; color: var(--muted) }
+#timeline span { grid-area: 1/2; color: var(--red) }
+#timeline form { grid-column: 1/-1; margin-top: .6rem }
+#timeline button { margin-right: .7rem }
+#composer {
+    border-block: 2px solid;
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: .7rem 1rem;
+    padding: 1rem 0;
+}
+#composer > :not(fieldset,button) { grid-column: 1/-1 }
+#composer textarea {
+    background: #fffcf5;
+    padding: .85rem 1rem;
+    border: 1px solid var(--rule);
+    border-radius: 2px;
+    min-height: 5rem;
+    resize: vertical;
+    font: 1.13rem/1.5 var(--serif);
+}
+#composer textarea:focus { border-color: var(--ink) }
+#composer button { grid-column: 2; align-self: end; background: var(--red); font-size: .95rem; padding: .9rem 1.55rem }
+#composer button::after { content: ' ↗' / ''; margin-left: .5rem }
+#composer button:hover { background: var(--ink) }
+#composer p { margin: 0; color: var(--muted); font-size: .83rem }
+#composer p:empty { display: none }
+#composer #message-error, #composer [data-send-status] { color: var(--red); font-weight: 600 }
+fieldset { margin: 0; border: 0; padding: 0; min-width: 0 }
+legend { padding: 0 }
+fieldset label { cursor: pointer; display: inline-flex; align-items: center; padding: .5rem 1rem .5rem 0; gap: .45rem; font-size: .95rem }
+fieldset input { accent-color: var(--red); width: 1.1rem; height: 1.1rem; margin: 0 }
+fieldset label:has(:checked) { color: var(--red); font-weight: bold }
+#attachments { margin-top: 1rem; font-size: .9rem }
+#attachments form { display: flex; flex-wrap: wrap; gap: .5rem; justify-content: space-between }
+#attachments input { max-width: 100% }
+#attachments a { display: block; margin-top: .6rem; overflow-wrap: anywhere }
+@media (max-width: 48rem) {
+    main { display: block; margin-top: 1.5rem }
+    aside { display: none }
+    main:not(:has(section)) aside { display: block; float: right; width: 23%; padding: 0 }
+    aside :is(span,i) { display: none }
+    aside svg { margin: 0 }
+    .directory { clear: both }
+    header span { text-align: right; max-width: 12rem }
+    .heading { flex-wrap: wrap; gap: .6rem }
+    #composer { display: flex; flex-direction: column }
+    #composer button { width: 100% }
+}
