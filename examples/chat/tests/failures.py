@@ -69,6 +69,7 @@ def chat(root, dep):
         SEDA_CHAT_PROVIDER="ollama",
         SEDA_OLLAMA_ADDR=address,
         SEDA_TELEMETRY="otlp",
+        SEDA_CHAT_DASHBOARD="1",
         OTEL_EXPORTER_OTLP_ENDPOINT="http://" + address,
         OTEL_METRIC_EXPORT_INTERVAL="250",
     )
@@ -206,6 +207,29 @@ def stop(proc, log):
     return next(e for e in entries if "export_loss_signals" in e)
 
 
+def wait_alarm(log, name, expected, after):
+    deadline = time.monotonic() + 7
+    while time.monotonic() < deadline:
+        data = os.pread(log.fileno(), 2**20, after)
+        for line in data.split(b"\n")[:-1]:
+            after += len(line) + 1
+            if line.startswith(b"{"):
+                dashboard = json.loads(line).get("dashboard", {})
+                if dashboard.get(name) is expected:
+                    assert dashboard["storage_ok"]
+                    print(
+                        name,
+                        expected,
+                        "queue",
+                        dashboard["queue_depth"],
+                        "loss",
+                        dashboard["export_loss"],
+                    )
+                    return after
+        time.sleep(0.05)
+    raise AssertionError(f"{name} did not reach {expected}")
+
+
 def outages(root, browser, dep):
     with chat(root, dep) as (proc, addr, log):
         alice, headers = member(browser, addr, dep, "Alice")
@@ -221,6 +245,7 @@ def outages(root, browser, dep):
         for i in range(8):
             assert send(addr, headers, csrf, f"queued {i}", [8, 9]) == 303
         assert send(addr, headers, csrf, "refused", [8, 9]) == 422
+        offset = wait_alarm(log, "capacity_alarm", True, 0)
         assert len(dep.prompts) == 3
         probe(addr)
         assert send(addr, headers, csrf, "humans only") == 303
@@ -231,6 +256,7 @@ def outages(root, browser, dep):
             18, timeout=15000
         )
         assert len(dep.prompts) == 19
+        offset = wait_alarm(log, "capacity_alarm", False, offset)
         print("provider refusal and recovery passed")
         dep.stall.set()
         assert dep.blocked.wait(3)
@@ -239,11 +265,12 @@ def outages(root, browser, dep):
         assert send(addr, headers, csrf, "private-marker", [8]) == 303
         expect(bob.get_by_text("private-marker")).to_be_visible()
         expect(bob.get_by_text("partial end", exact=True)).to_have_count(19)
-        time.sleep(0.55)
+        offset = wait_alarm(log, "export_alarm", True, offset)
         dep.fresh.clear()
         dep.stall.clear()
         probe(addr)
         assert dep.fresh.wait(5)
+        wait_alarm(log, "export_alarm", False, offset)
         for page in [alice, bob]:
             page.context.close()
         loss = stop(proc, log)

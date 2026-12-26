@@ -141,12 +141,24 @@ async fn upload(
             .await
             .map_err(internal)?;
             parts.link(2, &path).map_err(internal)?;
-            let mut pending = Pending(Some(path));
-            tx.commit().await.map_err(internal)?;
-            pending.0 = None;
+            let pending = Pending(Some(path));
+            publish(tx, pending).await?;
         }
     }
     writer
         .see_other(format!("/rooms/{room}").parse().map_err(internal)?)
         .await
+}
+
+async fn publish(
+    tx: sqlx::Transaction<'static, sqlx::Sqlite>,
+    mut pending: Pending,
+) -> Result<(), WriteError> {
+    tokio::spawn(async move {
+        tx.commit().await.map_err(internal)?;
+        pending.0.take();
+        Ok(())
+    })
+    .await
+    .map_err(internal)?
 }

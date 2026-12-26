@@ -11,7 +11,10 @@
 
 use std::{
     future::poll_fn,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     task::{Context, Poll, ready},
     time::Instant,
 };
@@ -226,12 +229,14 @@ impl Writer {
             return Err(self.reject(WriteError::Busy));
         };
         let (tx, rx) = mpsc::channel(QUEUE_FRAMES);
+        let discarded = Arc::new(AtomicBool::new(false));
         let (finish, finished) = oneshot::channel();
         let started = Instant::now();
         self.commit(
             StatusCode::OK,
             "text/event-stream",
             Body::Events(Events(Some(Queue {
+                discarded: discarded.clone(),
                 started,
                 outcome: "disconnect",
                 rx,
@@ -240,6 +245,7 @@ impl Writer {
             Commit::Live(finished),
         )?;
         Ok(Stream {
+            discarded,
             first: Some(started),
             tx: Some(tx),
             finish,
@@ -302,6 +308,7 @@ enum Frame {
 
 /// Each queue holds at most four frames and 16 KiB, including SSE framing.
 pub struct Stream {
+    discarded: Arc<AtomicBool>,
     first: Option<Instant>,
     tx: Option<mpsc::Sender<Frame>>,
     finish: oneshot::Sender<()>,
@@ -326,6 +333,19 @@ impl Drop for Wait {
 }
 
 impl Stream {
+    pub fn discard_pending(&mut self) -> bool {
+        if self
+            .tx
+            .as_ref()
+            .is_some_and(|tx| tx.capacity() == tx.max_capacity())
+        {
+            return false;
+        }
+        self.discarded.store(true, Ordering::Release);
+        self.tx.take();
+        true
+    }
+
     fn queued(&mut self, attempt: &mut Attempt, kind: &'static str) {
         attempt.0 = true;
         tracing::info!(target:"seda.metrics",metric="seda.writer.events",kind,count=1_u64);
@@ -454,6 +474,7 @@ pub struct Events(Option<Queue>);
 
 #[derive(Debug)]
 struct Queue {
+    discarded: Arc<AtomicBool>,
     started: Instant,
     outcome: &'static str,
     rx: mpsc::Receiver<Frame>,
@@ -501,6 +522,14 @@ impl Events {
     }
 
     fn decode(&mut self, frame: Option<Frame>) -> Result<Option<String>, IncompleteStream> {
+        if self
+            .0
+            .as_ref()
+            .is_some_and(|q| q.discarded.load(Ordering::Acquire))
+        {
+            self.0.take();
+            return Err(IncompleteStream);
+        }
         if let Some(Frame::Data(bytes, _charge)) = frame {
             return Ok(Some(bytes));
         }

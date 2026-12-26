@@ -156,6 +156,14 @@ class Proxy(BaseHTTPRequestHandler):
 
 def dashboard(log, trials):
     log.seek(0)
+    samples = {}
+    for line in log:
+        if not line.startswith("{"):
+            continue
+        fields = json.loads(line).get("fields", {})
+        if "enqueue_seconds" in fields:
+            samples.setdefault(fields["revision"], []).append(fields["enqueue_seconds"])
+    log.seek(0)
     summary = next(
         entry
         for line in log
@@ -177,7 +185,15 @@ def dashboard(log, trials):
         summary["pool"][k] for k in ["streams", "producers", "frames", "bytes"]
     )
     assert len(trials) == 9
-    assert summary["metrics"]["chat.update.propagation.duration"]["max"] < 0.3
+    enqueue = []
+    for _, _, revision in trials:
+        values = samples.get(revision, [])
+        assert len(values) >= 3, "inconclusive: missing matched delivery"
+        enqueue.append(max(values))
+    print("matched enqueue maxima in seconds", enqueue)
+    assert max(enqueue[3:]) < max(enqueue[:3]) + 0.1, (
+        "inconclusive: server also delayed"
+    )
     for i, label in enumerate(["socket", "visible"]):
         threshold = max(t[i] for t in trials[:3]) + 0.3
         assert (
@@ -219,6 +235,40 @@ def exercise(root, proxy, origin, browser, trials):
     assert eve.request.head(room + "/live").status == 204
     assert eve.goto(origin + "/login").status == 404
     assert alice.goto(room).headers["cache-control"] == "no-store"
+    old_csrf = alice.locator("#composer input[name=csrf]").input_value()
+    (old_cookie,) = alice.context.cookies()
+    alice.evaluate("async () => {await fetch('/rooms/session',{method:'POST'})}")
+    (new_cookie,) = alice.context.cookies()
+    assert old_cookie["value"] != new_cookie["value"] and new_cookie["path"] == "/"
+    alice.reload()
+    assert alice.locator("#composer input[name=csrf]").input_value() != old_csrf
+    spoof = {
+        "X-Forwarded-Host": "invalid.example",
+        "Forwarded": "proto=http",
+        "X-Chat-Principal": "Alice",
+    }
+    assert eve.request.get(room + "?view=recent", headers=spoof).status == 404
+    with closing(http.client.HTTPConnection(proxy.upstream, timeout=3)) as direct:
+        direct.request("GET", "/rooms/42", headers=spoof)
+        assert direct.getresponse().status == 403
+    for path in ["/messages", "/runs/1/cancel", "/runs/1/retry"]:
+        for enhanced in [False, True]:
+            headers = {"Origin": origin}
+            if enhanced:
+                headers["Datastar-Request"] = "true"
+            fields = {"submission_key": secrets.token_hex(16), "csrf": old_csrf}
+            if path == "/messages":
+                fields["message"] = "must not commit"
+            assert (
+                alice.request.post(room + path, headers=headers, form=fields).status
+                == 403
+            )
+            headers["Origin"] = "https://example.invalid"
+            fields["csrf"] = alice.locator("#composer input[name=csrf]").input_value()
+            assert (
+                alice.request.post(room + path, headers=headers, form=fields).status
+                == 403
+            )
     form = {
         "csrf": alice.locator("input[name=csrf]").first.input_value(),
         "submission_key": alice.locator(
@@ -294,8 +344,12 @@ def exercise(root, proxy, origin, browser, trials):
                 elapsed = time.monotonic() - start
                 expect(bob.locator("textarea")).to_have_value("unsent draft")
                 expect(alice.locator("textarea")).to_have_value("")
-                trials.append((receipt.result() - start, elapsed))
-                print("socket and visible seconds", trials[-1], "delay", delay)
+                with closing(sqlite3.connect(root / "chat.db")) as db:
+                    (revision,) = db.execute(
+                        "SELECT revision FROM rooms WHERE id=42"
+                    ).fetchone()
+                trials.append((receipt.result() - start, elapsed, revision))
+                print("socket and visible seconds", trials[-1][:2], "delay", delay)
                 if delay:
                     assert proxy.delayed and elapsed >= delay
         stream.close()
@@ -324,6 +378,21 @@ def exercise(root, proxy, origin, browser, trials):
     assert bob.request.get(url, headers={"Range": "bytes=1-2"}).body() == b"am"
     assert bob.request.get(url, headers={"Range": "bytes=100-"}).status == 416
     assert eve.request.get(url).status == 404
+    missing = url.rsplit("/", 1)[0] + "/" + secrets.token_hex(16)
+    for target, client in [(missing, bob.request), (url, eve.request)]:
+        denial = client.get(target, headers={"Range": "bytes=0-1"})
+        assert denial.status == 404 and not denial.body()
+        assert (
+            "content-range" not in denial.headers
+            and "content-disposition" not in denial.headers
+        )
+    with closing(
+        http.client.HTTPSConnection(
+            "127.0.0.1", proxy.server_port, context=ctx, timeout=3
+        )
+    ) as anonymous:
+        anonymous.request("GET", url.removeprefix(origin))
+        assert anonymous.getresponse().status == 404
     csrf = alice.locator("form[enctype] input[name=csrf]").input_value()
     for data, status in [(b"sample", 303), (b"different", 409)]:
         response = alice.request.post(
@@ -405,7 +474,7 @@ def run(root):
             SEDA_CHAT_PORT="0",
             SEDA_CHAT_PROVIDER="fake",
             SEDA_TELEMETRY="local",
-            SEDA_LOG="warn",
+            SEDA_LOG="debug",
             SEDA_CHAT_DB=str(root / "chat.db"),
             SEDA_CHAT_FILES=str(root / "files"),
             SEDA_CHAT_ORIGIN=origin,

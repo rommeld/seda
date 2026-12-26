@@ -74,13 +74,19 @@ async fn main() -> Result<()> {
     let (ready, started_worker) = tokio::sync::oneshot::channel();
     let mut task = tokio::spawn(worker::start(repository, provider, shutdown, Some(ready)));
     started_worker.await.context("worker startup failed")?;
+    let monitor = telemetry
+        .as_ref()
+        .filter(|_| std::env::var("SEDA_CHAT_DASHBOARD").as_deref() == Ok("1"))
+        .map(|t| t.monitor(pool.clone(), budgets.provider, stop.subscribe()));
     tracing::info!(target:"seda.metrics",metric="chat.ready.duration",value=started.elapsed().as_secs_f64());
     #[cfg(debug_assertions)]
     eprintln!("Local login: http://{address}/login");
     println!("Chat rooms: http://{address}/rooms");
-    let mut draining = stop.subscribe();
-    let server = seda::serve(listener, request_id::Layer.layer(app), async move {
-        let _ = draining.changed().await;
+    let (drain, draining) = tokio::sync::oneshot::channel();
+    let server = seda::serve_until(listener, request_id::Layer.layer(app), async move {
+        draining
+            .await
+            .unwrap_or_else(|_| tokio::time::Instant::now())
     });
     tokio::pin!(server);
     let mut worker_result = None;
@@ -93,19 +99,26 @@ async fn main() -> Result<()> {
     let unexpected = worker_result.is_some();
     let start = tokio::time::Instant::now();
     let deadline = start + budget;
+    let cleanup = deadline - std::time::Duration::from_secs(5);
     stop.send_replace(true);
-    let drained = tokio::time::timeout_at(deadline - std::time::Duration::from_secs(5), async {
+    let _ = drain.send(cleanup - std::time::Duration::from_millis(500));
+    let drained = tokio::time::timeout_at(cleanup, async {
         if server_result.is_none() {
             server_result = Some(server.await);
         }
+        tracing::info!(target:"seda.metrics",metric="chat.drain.http.duration",value=start.elapsed().as_secs_f64());
         if worker_result.is_none() {
             worker_result = Some((&mut task).await);
         }
+        if let Some(monitor)=monitor {let _=monitor.await;}
         pool.close().await;
     })
     .await;
     if drained.is_err() {
         task.abort();
+        if worker_result.is_none() {
+            let _ = task.await;
+        }
     }
     tracing::info!(target:"seda.metrics",metric="chat.drain.duration",value=start.elapsed().as_secs_f64());
     if let Some(telemetry) = telemetry {

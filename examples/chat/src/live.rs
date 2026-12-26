@@ -159,23 +159,34 @@ pub(super) async fn subscribe<B>(
                 if snapshot.messages.iter().any(|m|m.state=="Streaming" && !m.body.is_empty()) {
                     crate::browser::delay("delivery").await;
                 }
-                let allowed=match rooms.repository.authorize(room,session.human).await {
-                    Ok(())=>authorized().is_some(),Err(Error::Denied)=>false,Err(e)=>return Err(e.into()),
+                let event=elements(&views::timeline(&snapshot,&session.csrf),ElementPatchMode::Outer);
+                let allowed=async || match rooms.repository.authorize(room,session.human).await {
+                    Ok(())=>Ok(authorized().is_some()),Err(Error::Denied)=>Ok(false),Err(e)=>Err(WriteError::from(e)),
                 };
-                if !allowed {
+                if !allowed().await? {
+                    if stream.discard_pending(){return Err(WriteError::Closed);}
                     let lost=PatchSignals::new(r#"{"chatAccessLost":true}"#).into_datastar_event();
                     stream.encoded_event(&lost.to_string()).await?;
                     return Ok(true);
                 }
-                stream
-                    .encoded_event(&elements(
-                        &views::timeline(&snapshot,&session.csrf),
-                        ElementPatchMode::Outer,
-                    ))
-                    .instrument(tracing::info_span!("chat.enqueue")).await?;
+                let sent=tokio::select! {
+                    result=stream.encoded_event(&event).instrument(tracing::info_span!("chat.enqueue"))=>Some(result),
+                    _=async {
+                        loop {
+                            tokio::time::sleep(Duration::from_millis(100)).await;
+                            if !matches!(allowed().await,Ok(true)){break;}
+                        }
+                    }=>None,
+                };
+                if let Some(result)=sent {result?;} else {
+                    stream.discard_pending();
+                    return Err(WriteError::Closed);
+                }
                 delivery.0=true;
                 if let Some(n)=source {
-                    tracing::info!(target:"seda.metrics",metric="chat.update.propagation.duration",value=n.at.elapsed().as_secs_f64());
+                    let elapsed=n.at.elapsed().as_secs_f64();
+                    tracing::info!(target:"seda.metrics",metric="chat.update.propagation.duration",value=elapsed);
+                    tracing::debug!(target:"seda_chat::delivery",revision=n.revision,enqueue_seconds=elapsed);
                 }
                 tracing::info!(target:"seda.metrics",metric="chat.deliveries",kind=outcome,count=1_u64);
                 if revision.is_none() {
@@ -191,6 +202,7 @@ pub(super) async fn subscribe<B>(
                 if idle {stream.comment("keepalive").await?;}
             }
             Err(Error::Denied) => {
+                if stream.discard_pending(){return Err(WriteError::Closed);}
                 let lost = PatchSignals::new(r#"{"chatAccessLost":true}"#).into_datastar_event();
                 stream.encoded_event(&lost.to_string()).await?;
                 return Ok(true);

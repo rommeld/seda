@@ -41,14 +41,37 @@ where
         + 'static,
     B: Body<Data: Send, Error: Into<Box<dyn Error + Send + Sync>>> + Send + 'static,
 {
+    serve_until(listener, service, async move {
+        stop.await;
+        tokio::time::Instant::now()
+    })
+    .await
+}
+
+pub async fn serve_until<S, B>(
+    listener: TcpListener,
+    service: S,
+    stop: impl Future<Output = tokio::time::Instant>,
+) -> io::Result<()>
+where
+    S: Service<
+            Request<Incoming>,
+            Response = Response<B>,
+            Future: Send,
+            Error: Into<Box<dyn Error + Send + Sync>>,
+        > + Clone
+        + Send
+        + 'static,
+    B: Body<Data: Send, Error: Into<Box<dyn Error + Send + Sync>>> + Send + 'static,
+{
     tokio::pin!(stop);
     let mut connections = JoinSet::new();
     let handlers = Supervisor::default();
     let (drain, _) = tokio::sync::watch::channel(());
-    let result = loop {
+    let (result, deadline) = loop {
         tokio::select! {
             biased;
-            () = &mut stop => break Ok(()),
+            deadline = &mut stop => break (Ok(()),deadline),
             Some(result) = connections.join_next(), if !connections.is_empty() => {
                 if let Err(error) = result {
                     tracing::warn!(panic=error.is_panic(), "connection task failed");
@@ -57,7 +80,7 @@ where
             accepted = listener.accept() => {
                 let (socket, _) = match accepted {
                     Ok(connection) => connection,
-                    Err(error) => break Err(error),
+                    Err(error) => break (Err(error),tokio::time::Instant::now()),
                 };
                 let service = TowerToHyperService::new(service.clone());
                 let mut shutdown = drain.subscribe();
@@ -85,11 +108,11 @@ where
 
     drop(listener);
     drain.send_replace(());
-    let _ = tokio::time::timeout(std::time::Duration::from_millis(250), async {
+    let _ = tokio::time::timeout_at(deadline, async {
         while connections.join_next().await.is_some() {}
     })
     .await;
-    tracing::info!(forced = connections.len(), "connection drain");
+    tracing::info!(target:"seda.metrics",metric="seda.connections.forced",count=connections.len() as u64);
     connections.shutdown().await;
     handlers.shutdown().await;
     result
