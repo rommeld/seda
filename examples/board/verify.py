@@ -81,8 +81,9 @@ def server(binary, mode):
                 "board delivery",
                 "board enqueue",
                 "seda.writer.events",
-                "seda.http",
-                "seda.relay",
+                "seda.http.head.duration",
+                "seda.writer.first.duration",
+                "seda.relay.publish.duration",
             ]:
                 assert signal_name in output, signal_name
             assert "private-marker" not in output and "proofs" not in output

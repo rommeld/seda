@@ -156,9 +156,19 @@ def exercise(mode, sample="1", stall=False):
         ]
         assert len(links) == 2 and links[0] == links[1] and links[0] in commands, links
     counts = []
+    stable = {
+        'seda.http.head.duration': {'route','method','class'},
+        'seda.writer.first.duration': set(),
+        'seda.relay.publish.duration': set(),
+    }
+    observed=set()
     for metric in metrics:
         for point in getattr(metric, metric.WhichOneof("data")).data_points:
             labels = {a.key: a.value.string_value for a in point.attributes}
+            if metric.name in stable:
+                assert metric.unit=='s' and metric.WhichOneof('data')=='histogram'
+                assert labels.keys()==stable[metric.name],metric.name
+                observed.add(metric.name)
             assert labels.keys() <= {"route", "method", "class", "kind", "committed"}
             assert "42" not in str(labels) and "43" not in str(labels)
             if (
@@ -167,6 +177,7 @@ def exercise(mode, sample="1", stall=False):
                 and labels.get("class") == "2"
             ):
                 counts.append(point.count)
+    assert observed==stable.keys(),observed
     assert counts == [2], counts
 
 

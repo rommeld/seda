@@ -1,0 +1,27 @@
+name: Preview rehearsal
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '15 4 * * 1'
+permissions:
+  contents: read
+jobs:
+  stage:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v7
+      - run: rustup toolchain install 1.95.0 stable nightly --profile minimal
+      - run: cargo test --workspace --locked
+      - run: cargo test --workspace --all-features --locked
+      - run: cargo test --locked -p seda-board -- --ignored
+      - run: cargo doc --locked --workspace --no-deps
+      - run: python3 release/stage.py "$RUNNER_TEMP/first"
+      - run: python3 release/stage.py "$RUNNER_TEMP/second"
+      - run: cmp "$RUNNER_TEMP/first/report.json" "$RUNNER_TEMP/second/report.json"
+      - run: uv run --no-project --python 3.13 --with pytest-playwright playwright install --with-deps chromium
+      - run: uv run --no-project --python 3.13 --with pytest-playwright --with opentelemetry-proto==1.38.0 python release/consume.py "$RUNNER_TEMP/first"
+      - run: test -z "$(git status --porcelain)"
