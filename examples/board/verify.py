@@ -29,8 +29,8 @@ def standalone(project):
         (BOARD / "Cargo.toml")
         .read_text()
         .replace(
-            'seda = { path = "../.." }',
-            f'web = {{ package = "seda", path = "{ROOT.as_posix()}" }}',
+            'seda = { package = "seda-web", path = "../.." }',
+            f'web = {{ package = "seda-web", path = "{ROOT.as_posix()}" }}',
         )
     )
     (project / "Cargo.toml").write_text(manifest)

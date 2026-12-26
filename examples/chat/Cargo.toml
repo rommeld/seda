@@ -32,7 +32,7 @@ http = "1"
 http-body-util = "0.1"
 hyper = "1"
 maud.workspace = true
-seda = { path = "../.." }
+seda = { package = "seda-web", path = "../.." }
 serde.workspace = true
 tokio = { version = "1", features = ["macros", "net", "rt", "signal", "sync", "time"] }
 tower-layer = "0.3"

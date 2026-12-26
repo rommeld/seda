@@ -1,8 +1,13 @@
 [package]
 name = "seda-macros"
-version = "0.1.0"
-edition = "2024"
-publish = false
+description = "Typed route declarations for seda-web"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+include.workspace = true
 
 [lib]
 proc-macro = true
@@ -12,5 +17,5 @@ workspace = true
 
 [dependencies]
 quote = "1"
-seda-path = { path = "../seda-path" }
+seda-path = { path = "../seda-path", version = "=0.1.0-preview.1" }
 syn = "3"

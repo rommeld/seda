@@ -16,7 +16,7 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-seda = { path = "$SEDA" }
+seda = { package = "seda-web", path = "$SEDA" }
 tokio = { version = "1", features = ["macros", "rt", "net", "signal"] }
 EOF
 cat > src/main.rs <<'EOF'

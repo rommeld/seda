@@ -1650,8 +1650,93 @@ dependencies = [
 ]
 
 [[package]]
-name = "seda"
+name = "seda-bench"
 version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "futures-util",
+ "http 1.6.0",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "seda-web",
+ "tokio",
+]
+
+[[package]]
+name = "seda-board"
+version = "0.1.0"
+dependencies = [
+ "http 1.6.0",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "maud",
+ "seda-web",
+ "serde",
+ "tokio",
+ "tower",
+ "tower-http",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
+name = "seda-chat"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "datastar",
+ "futures-util",
+ "getrandom 0.4.4",
+ "http 1.6.0",
+ "http-body-util",
+ "http-bytes",
+ "hyper",
+ "hyper-util",
+ "maud",
+ "opentelemetry",
+ "opentelemetry-otlp",
+ "opentelemetry_sdk",
+ "reqwest",
+ "scraper",
+ "seda-web",
+ "seda-writer",
+ "serde",
+ "serde_json",
+ "sha2",
+ "sqlx",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tower-layer",
+ "tower-service",
+ "tracing",
+ "tracing-appender",
+ "tracing-opentelemetry",
+ "tracing-subscriber",
+]
+
+[[package]]
+name = "seda-macros"
+version = "0.1.0-preview.1"
+dependencies = [
+ "quote",
+ "seda-path",
+ "syn 3.0.10",
+]
+
+[[package]]
+name = "seda-path"
+version = "0.1.0-preview.1"
+dependencies = [
+ "percent-encoding",
+ "thiserror",
+]
+
+[[package]]
+name = "seda-web"
+version = "0.1.0-preview.1"
 dependencies = [
  "cap-fs-ext",
  "cap-std",
@@ -1684,93 +1769,8 @@ dependencies = [
 ]
 
 [[package]]
-name = "seda-bench"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "futures-util",
- "http 1.6.0",
- "http-body-util",
- "hyper",
- "hyper-util",
- "seda",
- "tokio",
-]
-
-[[package]]
-name = "seda-board"
-version = "0.1.0"
-dependencies = [
- "http 1.6.0",
- "http-body-util",
- "hyper",
- "hyper-util",
- "maud",
- "seda",
- "serde",
- "tokio",
- "tower",
- "tower-http",
- "tracing",
- "tracing-subscriber",
-]
-
-[[package]]
-name = "seda-chat"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "datastar",
- "futures-util",
- "getrandom 0.4.4",
- "http 1.6.0",
- "http-body-util",
- "http-bytes",
- "hyper",
- "hyper-util",
- "maud",
- "opentelemetry",
- "opentelemetry-otlp",
- "opentelemetry_sdk",
- "reqwest",
- "scraper",
- "seda",
- "seda-writer",
- "serde",
- "serde_json",
- "sha2",
- "sqlx",
- "tempfile",
- "thiserror",
- "tokio",
- "tower-layer",
- "tower-service",
- "tracing",
- "tracing-appender",
- "tracing-opentelemetry",
- "tracing-subscriber",
-]
-
-[[package]]
-name = "seda-macros"
-version = "0.1.0"
-dependencies = [
- "quote",
- "seda-path",
- "syn 3.0.10",
-]
-
-[[package]]
-name = "seda-path"
-version = "0.1.0"
-dependencies = [
- "percent-encoding",
- "thiserror",
-]
-
-[[package]]
 name = "seda-writer"
-version = "0.1.0"
+version = "0.1.0-preview.1"
 dependencies = [
  "http 1.6.0",
  "maud",

@@ -1,8 +1,13 @@
 [package]
 name = "seda-path"
-version = "0.1.0"
-edition = "2024"
-publish = false
+description = "Path parsing and rendering for seda-web"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+include.workspace = true
 
 [lints]
 workspace = true
