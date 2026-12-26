@@ -12,6 +12,8 @@ use views::Draft;
 #[cfg(feature = "browser-tests")]
 mod browser;
 mod command;
+mod deployment;
+mod files;
 mod live;
 mod provider;
 mod repository;
@@ -33,53 +35,79 @@ route!(RETRY, POST,"/rooms/{room}/runs/{run}/retry",{room:i64,run:i64});
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
+    let started = tokio::time::Instant::now();
+    let config = deployment::Config::load()?;
     let path = std::env::var_os("SEDA_CHAT_DB")
         .map(PathBuf::from)
         .unwrap_or_else(|| "chat.sqlite".into());
-    let repository = Repository::open(&path).await?;
     let port = std::env::var("SEDA_CHAT_PORT")
         .ok()
         .map(|s| s.parse::<u16>())
         .transpose()
         .context("invalid SEDA_CHAT_PORT")?
         .unwrap_or(8080);
+    let repository = Repository::open(&path).await?;
+    let limits = seda::LiveLimits::default();
+    let provider = provider::Provider::configured(&repository)?;
+    let (stop, shutdown) = tokio::sync::watch::channel(false);
+    let app = configured_chat(repository.clone(), limits.clone(), config, shutdown.clone())?;
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await?;
     let address = listener.local_addr()?;
-    let limits = seda::LiveLimits::default();
-    let telemetry = telemetry::start(limits.clone(), repository.changes.clone())?;
-    let app = build_chat(repository.clone(), limits)?;
-    let provider = provider::Provider::configured(&repository)?;
+    let telemetry = telemetry::start(limits, repository.changes.clone())?;
     repository.recover().await?;
-    let (stop, shutdown) = tokio::sync::watch::channel(false);
+    let pool = repository.pool.clone();
     let mut task = tokio::spawn(worker::run(repository, provider, shutdown));
+    tokio::task::yield_now().await;
+    anyhow::ensure!(!task.is_finished(), "worker startup failed");
+    tracing::info!(target:"seda.metrics",metric="chat.ready.duration",value=started.elapsed().as_secs_f64());
     #[cfg(debug_assertions)]
     eprintln!("Local login: http://{address}/login");
     println!("Chat rooms: http://{address}/rooms");
-    let mut interrupt = Ok(());
-    let result = {
-        let server = seda::serve(listener, request_id::Layer.layer(app), async {
-            interrupt = tokio::signal::ctrl_c().await;
-            stop.send_replace(true);
-        });
-        tokio::pin!(server);
-        tokio::select! {
-            result = &mut server => {
-                stop.send_replace(true);
-                tokio::time::timeout(std::time::Duration::from_secs(5),task).await???;
-                result
-            },
-            outcome = &mut task => {
-                outcome??;
-                if !*stop.borrow() { anyhow::bail!("worker stopped unexpectedly"); }
-                server.await
-            }
-        }
-    };
-    if let Some(telemetry) = telemetry {
-        telemetry.shutdown();
+    let mut draining = stop.subscribe();
+    let server = seda::serve(listener, request_id::Layer.layer(app), async move {
+        let _ = draining.changed().await;
+    });
+    tokio::pin!(server);
+    let mut worker_result = None;
+    let mut server_result = None;
+    tokio::select! {
+        result=&mut server=>server_result=Some(result),
+        result=&mut task=>worker_result=Some(result),
+        signal=deployment::terminate()=>signal?,
     }
-    result?;
-    interrupt.context("failed to wait for Ctrl+C")
+    let unexpected = worker_result.is_some();
+    let start = tokio::time::Instant::now();
+    let deadline = start + std::time::Duration::from_secs(30);
+    stop.send_replace(true);
+    let drained = tokio::time::timeout_at(deadline - std::time::Duration::from_secs(5), async {
+        if server_result.is_none() {
+            server_result = Some(server.await);
+        }
+        if worker_result.is_none() {
+            worker_result = Some((&mut task).await);
+        }
+        pool.close().await;
+    })
+    .await;
+    if drained.is_err() {
+        task.abort();
+    }
+    tracing::info!(target:"seda.metrics",metric="chat.drain.duration",value=start.elapsed().as_secs_f64());
+    if let Some(telemetry) = telemetry {
+        let (done, wait) = tokio::sync::oneshot::channel();
+        std::thread::spawn(move || {
+            telemetry.shutdown();
+            let _ = done.send(());
+        });
+        tokio::time::timeout_at(deadline, wait)
+            .await
+            .context("telemetry shutdown timeout")??;
+    }
+    drained.context("drain timeout")?;
+    server_result.context("server stopped")??;
+    worker_result.context("worker stopped")???;
+    anyhow::ensure!(!unexpected, "worker stopped unexpectedly");
+    Ok(())
 }
 
 fn internal(_: impl std::fmt::Display) -> WriteError {
@@ -140,7 +168,22 @@ struct Rooms {
     client: Arc<live::Client>,
 }
 
+#[cfg(test)]
 fn build_chat(repository: Repository, limits: seda::LiveLimits) -> Result<App> {
+    configured_chat(
+        repository,
+        limits,
+        Default::default(),
+        tokio::sync::watch::channel(false).1,
+    )
+}
+
+fn configured_chat(
+    repository: Repository,
+    limits: seda::LiveLimits,
+    config: deployment::Config,
+    shutdown: tokio::sync::watch::Receiver<bool>,
+) -> Result<App> {
     let mut builder = AppBuilder::new();
     let rooms = Rooms {
         repository,
@@ -148,10 +191,17 @@ fn build_chat(repository: Repository, limits: seda::LiveLimits) -> Result<App> {
         client: Arc::new(live::assets(&mut builder)?),
     };
     #[cfg(any(debug_assertions, test))]
-    development(&mut builder, rooms.sessions.clone());
-    #[cfg(feature = "browser-tests")]
+    if config.proxy.is_none() {
+        development(&mut builder, rooms.sessions.clone());
+    }
+    #[cfg(all(feature = "browser-tests", debug_assertions))]
     browser::routes(&mut builder, rooms.repository.fake.clone());
-    live::register(&mut builder, rooms.clone(), limits);
+    deployment::register(&mut builder, &rooms, config.proxy, shutdown.clone())?;
+    let uploads = config.root.is_some();
+    if let Some(root) = config.root {
+        files::register(&mut builder, &rooms, root)?;
+    }
+    live::register(&mut builder, rooms.clone(), limits, shutdown);
     builder.scope(Prefix::new("/rooms")?, |req, next| async move {
         let id = req.extensions().get::<request_id::Id>().cloned();
         let mut response = next.run(req).await;
@@ -196,6 +246,11 @@ fn build_chat(repository: Repository, limits: seda::LiveLimits) -> Result<App> {
             let timeline = rooms.repository.room(room, session.human).await?;
             let action = SEND.action(&SendParams { room }).map_err(internal)?;
             let draft = Draft {
+                files: if uploads {
+                    Some(files::list(&rooms, room, session.human).await?)
+                } else {
+                    None
+                },
                 agents: rooms.repository.agents(room).await?,
                 submission_key: session::token(),
                 csrf: session.csrf,
@@ -236,6 +291,7 @@ impl Rooms {
         writer: Writer,
     ) -> Result<(), WriteError> {
         #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
         struct Form {
             csrf: String,
             submission_key: String,

@@ -28,6 +28,68 @@ const SEND: &str = "/rooms/42/messages";
 const LIVE: &str = "/rooms/42/live";
 const LIMIT: Duration = Duration::from_secs(5);
 
+#[tokio::test]
+async fn h2_reset_releases_only_one_viewer() {
+    use http_body_util::{BodyExt, Empty};
+    use hyper_util::rt::{TokioExecutor, TokioIo};
+    timeout(LIMIT, async {
+        let (_file, repo) = database().await;
+        let limits = seda::LiveLimits::default();
+        let s = Server::with_limits(repo.clone(), limits.clone()).await;
+        let cookie = s.login(1).await;
+        let socket = TcpStream::connect(s.addr).await.unwrap();
+        let (mut client, connection) =
+            hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(socket))
+                .await
+                .unwrap();
+        let driver = tokio::spawn(connection);
+        let get = |path: &str| {
+            Request::get(format!("http://{}{path}", s.addr))
+                .header("cookie", &cookie)
+                .body(Empty::<hyper::body::Bytes>::new())
+                .unwrap()
+        };
+        let first = client.send_request(get(LIVE)).await.unwrap();
+        assert_eq!(first.version(), http::Version::HTTP_2);
+        let mut healthy = client.send_request(get(LIVE)).await.unwrap().into_body();
+        healthy.frame().await.unwrap().unwrap();
+        assert_eq!(repo.subscribers(42), 2);
+        let sibling = client.send_request(get(SHOW));
+        drop(first);
+        let page = sibling.await.unwrap();
+        assert_eq!(page.status(), 200);
+        page.collect().await.unwrap();
+        while repo.subscribers(42) != 1 {
+            tokio::task::yield_now().await;
+        }
+        let probe = client.send_request(get("/health/ready")).await.unwrap();
+        assert_eq!(probe.headers()["content-type"], "application/json");
+        assert_eq!(probe.headers()["cache-control"], "no-store");
+        assert_eq!(
+            probe.collect().await.unwrap().to_bytes(),
+            r#"{"ready":true}"#
+        );
+        let page = s.room(&cookie).await;
+        s.submit(&cookie, &page.form("survivor")).await.redirect();
+        let mut received = Vec::new();
+        while !String::from_utf8_lossy(&received).contains("survivor") {
+            received.extend(healthy.frame().await.unwrap().unwrap().into_data().unwrap());
+        }
+        drop(healthy);
+        drop(client);
+        s.close().await;
+        let _ = driver.await;
+        assert_eq!(repo.subscribers(42), 0);
+        let stats = limits.stats();
+        assert_eq!(
+            (stats.bytes, stats.active_producers, stats.active_streams),
+            (0, 0, 0)
+        );
+    })
+    .await
+    .unwrap();
+}
+
 struct Server {
     addr: SocketAddr,
     stop: oneshot::Sender<()>,
@@ -671,7 +733,13 @@ async fn concurrent_native_submissions_and_profile_refresh() {
     assert_ne!(first.field("csrf"), first.field("submission_key"));
     assert!(first.body.contains("agent_id"));
     assert!(!first.body.contains("name=\"author"));
-    let form = first.form("hello&author=Bob&human=2");
+    assert_eq!(
+        s.submit(&alice, &first.form("hello&author=Bob&human=2"))
+            .await
+            .status,
+        400
+    );
+    let form = first.form("hello");
     let (a, b) = tokio::join!(s.submit(&alice, &form), s.submit(&alice, &form));
     a.redirect();
     b.redirect();

@@ -3,7 +3,7 @@ use std::{error::Error, future::Future, io};
 use http::{Request, Response};
 use hyper::{
     body::{Body, Incoming},
-    server::conn::http1,
+    rt::Executor,
 };
 use hyper_util::{
     rt::{TokioIo, TokioTimer},
@@ -14,7 +14,13 @@ use tower_service::Service;
 
 use crate::supervisor::{SERVER, Supervisor};
 
-/// Serves HTTP/1 on an already-bound listener using a cloneable Tower service.
+impl<F: Future<Output = ()> + Send + 'static> Executor<F> for Supervisor {
+    fn execute(&self, future: F) {
+        self.spawn(SERVER.scope(self.clone(), future));
+    }
+}
+
+/// Serves HTTP/1 and prior-knowledge HTTP/2 on an already-bound listener.
 ///
 /// Response bodies can stream data using Hyper's [`Body`] trait.
 /// When `stop` resolves, cancels and joins active connections and Writer handlers.
@@ -38,6 +44,7 @@ where
     tokio::pin!(stop);
     let mut connections = JoinSet::new();
     let handlers = Supervisor::default();
+    let (drain, _) = tokio::sync::watch::channel(());
     let result = loop {
         tokio::select! {
             biased;
@@ -53,14 +60,23 @@ where
                     Err(error) => break Err(error),
                 };
                 let service = TowerToHyperService::new(service.clone());
+                let mut shutdown = drain.subscribe();
+                let mut builder = hyper_util::server::conn::auto::Builder::new(handlers.clone());
+                builder.http1().max_buf_size(32 * 1024).timer(TokioTimer::new());
                 connections.spawn(SERVER.scope(handlers.clone(), async move {
-                    let result = http1::Builder::new()
-                        .max_buf_size(32 * 1024)
-                        .timer(TokioTimer::new())
-                        .serve_connection(TokioIo::new(socket), service)
-                        .await;
+                    let connection = builder.serve_connection(TokioIo::new(socket), service);
+                    tokio::pin!(connection);
+                    let result = tokio::select! {
+                        biased;
+                        _ = shutdown.changed() => {
+                            connection.as_mut().graceful_shutdown();
+                            connection.await
+                        }
+                        result = &mut connection => result,
+                    };
                     if let Err(error) = result {
-                        tracing::warn!(parse=error.is_parse(), timeout=error.is_timeout(), "connection failed");
+                        let http = error.downcast_ref::<hyper::Error>();
+                        tracing::warn!(parse=http.is_some_and(hyper::Error::is_parse), timeout=http.is_some_and(hyper::Error::is_timeout), "connection failed");
                     }
                 }));
             }
@@ -68,6 +84,12 @@ where
     };
 
     drop(listener);
+    drain.send_replace(());
+    let _ = tokio::time::timeout(std::time::Duration::from_millis(250), async {
+        while connections.join_next().await.is_some() {}
+    })
+    .await;
+    tracing::info!(forced = connections.len(), "connection drain");
     connections.shutdown().await;
     handlers.shutdown().await;
     result

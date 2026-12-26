@@ -11,6 +11,45 @@ Upgrades preserve a customized or previously used Assistant. Room 43 only shows 
 Only the author can cancel a queued or streaming reply. Cancellation keeps saved text and stops local consumption, not necessarily remote processing or billing.
 Retry a failed or interrupted reply to reuse its original settings and history. Cancelled replies cannot be retried. Send a new message for fresh context.
 
+## Rehearse a single host
+
+Run these commands at the repository root with OpenSSL 3 and Python 3.13:
+
+```sh
+cargo test --locked -p seda-chat
+cargo build --locked --release -p seda-chat
+uv run --project examples/chat --locked playwright install chromium
+uv run --project examples/chat --locked python examples/chat/tests/rehearse.py
+```
+
+The [rehearsal](tests/rehearse.py) starts a disposable loopback proxy and a single worker. Both hops use HTTP/1.1. The separate `h2_reset_releases_only_one_viewer` test uses direct HTTP/2. Do not expose the test proxy. Chromium ignores server certificate errors in these isolated contexts. The socket probe verifies the fixture CA.
+
+Keep the upstream on loopback. Set `SEDA_CHAT_ORIGIN` to the exact HTTPS origin without a trailing slash. Share a random 64-digit hexadecimal `SEDA_CHAT_PROXY_KEY` only with the proxy. The proxy must verify client certificates against a dedicated issuer. Replace incoming `X-Chat-Key` and `X-Chat-Principal` with the proxy key and verified certificate name. Only Alice, Bob and Eve map to fixture accounts. Preserve Origin and cookies. Never cache room responses. Disable compression and buffering for live responses. The upstream timeout is 40 seconds for a 15-second heartbeat.
+
+### Check the user experience
+
+1. Sign in as Alice and Bob in separate contexts. Open room 42. Wait for **Current** before sending a message. Eve must receive 404.
+2. Compare Bob's visible message with the same complete event on the socket. The fixture adds 600 ms to live proxy writes for one submission. Both alerts must fire above baseline plus 300 ms and clear after recovery. This checks fault detection, not a production latency target.
+3. Upload a small file as Alice. Reload Bob's page to see the link. Verify a partial download. Reject a file over 1 MiB with 413. Check the private directory for leftover parts.
+4. Open Bob's second tab. Delete his membership without publishing a notice. Both tabs must show **Access lost** after the next access check. The saved URL must return 404. Only Alice should see the next message.
+5. Check the restored message rows against the backup. The fixture removes its database, private directory and certificates on exit.
+
+### Diagnose and recover
+
+Check `/health/live` first. Then check `/health/ready` for storage access. Neither probe contacts the model or collector. Keep traffic off a host with failed readiness. An unexpected worker exit stops the server.
+
+| Symptom | First check | Recovery check |
+| --- | --- | --- |
+| One viewer disconnects | Compare active subscriptions and Writer permits. | A sibling request succeeds on the same connection. |
+| File denied | Check membership and the room association before checking the private root. | A member can read a range. A former member gets 404. |
+| Bob still sees updates | Check the membership commit and wait one heartbeat. | Both tabs discard the timeline. |
+| Reply interrupted | Check the saved partial text and previous worker exit. | Retry explicitly once. Check the linked attempt. |
+| Drain stalls | Check forced connections and remaining worker claims. | Send SIGTERM or Ctrl+C once. Allow 30 seconds including five for telemetry. Verify zero live resources. |
+| Browser update late | Compare server enqueue, socket receipt and visible time. | Restore streaming and rerun the matched probes. |
+| Agent unavailable or telemetry stale | Send without agents. Compare queue time with first text. Check collector reachability independently. | Restore one dependency at a time. Verify new deliveries and fresh samples. |
+
+For rollback, stop writes and wait for the worker to exit. Back up SQLite with `.backup`, not a copy of the active database file. Keep the matching private directory and binary. Restore to a new path and check `PRAGMA integrity_check` before starting one replacement. Never pair an old database with a newer WAL. Use an absolute, private `SEDA_CHAT_FILES` directory outside the asset tree. Without this setting the file routes are absent. After a crash, reconcile opaque names against `attachments.id` offline. Quarantine unreferenced files and staging directories before cleanup.
+
 ## Test real replies
 
 Run one of these commands from `examples/chat`. Each runs Planner and Critic separately with a fresh database and two Chromium sessions per profile. CI skips both providers, even if you set the flags.

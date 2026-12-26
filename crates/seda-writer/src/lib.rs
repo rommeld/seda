@@ -172,6 +172,18 @@ impl Writer {
         self.reply(status, "text/html; charset=utf-8", html.into_string())
     }
 
+    /// Serialize before handing off headers. Do not expose serializer diagnostics.
+    pub async fn json(
+        self,
+        status: StatusCode,
+        value: impl serde::Serialize,
+    ) -> Result<(), WriteError> {
+        match serde_json::to_string(&value) {
+            Ok(text) => self.reply(status, "application/json", text),
+            Err(_) => Err(self.reject(WriteError::Public(StatusCode::INTERNAL_SERVER_ERROR))),
+        }
+    }
+
     /// Hand off a complete plain-text reply of at most 1 MiB.
     pub async fn text(self, status: StatusCode, text: String) -> Result<(), WriteError> {
         self.reply(status, "text/plain; charset=utf-8", text)

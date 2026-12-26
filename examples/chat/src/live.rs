@@ -37,11 +37,25 @@ pub fn assets(builder: &mut AppBuilder) -> anyhow::Result<Client> {
     Ok(client)
 }
 
-pub fn register(builder: &mut AppBuilder, rooms: Rooms, limits: LiveLimits) {
+pub fn register(
+    builder: &mut AppBuilder,
+    rooms: Rooms,
+    limits: LiveLimits,
+    shutdown: tokio::sync::watch::Receiver<bool>,
+) {
     builder.writer_live(
         &LIVE,
         limits,
-        move |req, LiveParams { room }, writer| subscribe(rooms.clone(), req, room, writer),
+        move |req, LiveParams { room }, writer| {
+            let mut shutdown = shutdown.clone();
+            let rooms = rooms.clone();
+            async move {
+                tokio::select! {
+                    Ok(_)=shutdown.wait_for(|v|*v)=>Err(WriteError::Closed),
+                    result=subscribe(rooms, req, room, writer)=>result,
+                }
+            }
+        },
         |_| {
             let mut metadata = Response::new(());
             metadata.headers_mut().insert(
@@ -128,6 +142,14 @@ pub(super) async fn subscribe<B>(
                 #[cfg(feature="browser-tests")]
                 if snapshot.messages.iter().any(|m|m.state=="Streaming" && !m.body.is_empty()) {
                     crate::browser::delay("delivery").await;
+                }
+                let allowed=match rooms.repository.authorize(room,session.human).await {
+                    Ok(())=>authorized().is_some(),Err(Error::Denied)=>false,Err(e)=>return Err(e.into()),
+                };
+                if !allowed {
+                    let lost=PatchSignals::new(r#"{"chatAccessLost":true}"#).into_datastar_event();
+                    stream.encoded_event(&lost.to_string()).await?;
+                    return Ok(true);
                 }
                 stream
                     .encoded_event(&elements(

@@ -4,6 +4,7 @@ use seda::{Action, Html};
 use crate::repository::Room;
 
 #[derive(Default, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Draft {
     pub message: String,
     pub submission_key: String,
@@ -13,6 +14,8 @@ pub struct Draft {
     pub agent_id: Vec<i64>,
     #[serde(skip)]
     pub agents: Vec<(i64, String)>,
+    #[serde(skip)]
+    pub files: Option<Vec<String>>,
 }
 
 #[cfg(any(debug_assertions, test))]
@@ -76,6 +79,16 @@ pub fn room(
                 div id="announcements" aria-live="polite" {}
                 (timeline(room,&draft.csrf))
                 (composer(action, draft, error))
+                @if let Some(files) = &draft.files {
+                    form method="post" enctype="multipart/form-data" action=(format!("/rooms/{}/files",room.id)) {
+                        input type="hidden" name="csrf" value=(&draft.csrf);
+                        input type="file" name="file" required;
+                        button type="submit" { "Upload attachment" }
+                    }
+                    @for id in files {
+                        a href=(format!("/rooms/{}/files/{id}",room.id)) { "Attachment " (id) }
+                    }
+                }
                 @if let Some(id) = request_id { small id="request-id" { (id) } }
             }
         }),

@@ -607,6 +607,25 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e4eba85ea1d0a966a983acd07deee566e67395d2d96b6fb39e62b5a833f1eb0b"
 
 [[package]]
+name = "h2"
+version = "0.4.21"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b634322c4924093fe6a6e05ecbe5717cd3c6014934455f4ae8e5cf14ba3264a8"
+dependencies = [
+ "atomic-waker",
+ "bytes 1.12.2",
+ "fnv",
+ "futures-core",
+ "futures-sink",
+ "http 1.6.0",
+ "indexmap",
+ "slab",
+ "tokio",
+ "tokio-util",
+ "tracing",
+]
+
+[[package]]
 name = "hashbrown"
 version = "0.16.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -757,7 +776,9 @@ checksum = "0b4103e2402359816f712c8d94e2258d6a1af36030e67bdec27448b22526eb0c"
 dependencies = [
  "atomic-waker",
  "bytes 1.12.2",
+ "futures-channel",
  "futures-core",
+ "h2",
  "http 1.6.0",
  "http-body",
  "httparse",
@@ -1671,6 +1692,7 @@ dependencies = [
  "http-body-util",
  "http-bytes",
  "hyper",
+ "hyper-util",
  "maud",
  "opentelemetry",
  "opentelemetry-otlp",
@@ -1717,6 +1739,8 @@ version = "0.1.0"
 dependencies = [
  "http 1.6.0",
  "maud",
+ "serde",
+ "serde_json",
  "thiserror",
  "tokio",
  "tracing",
@@ -2329,6 +2353,7 @@ dependencies = [
  "bytes 1.12.2",
  "futures-core",
  "futures-sink",
+ "libc",
  "pin-project-lite",
  "tokio",
 ]
