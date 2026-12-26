@@ -39,6 +39,7 @@ impl Repository {
                 if matches!(status.as_str(), "failed" | "interrupted")
                     && failure.as_deref() != Some("cancelled") =>
             {
+                self.budgets.admit(&mut tx, room, human, 1).await?;
                 retry(&mut tx, job).await?
             }
             Control::Retry => return Err(Error::Conflict),
@@ -106,8 +107,7 @@ async fn retry(db: &mut SqliteConnection, job: Job) -> Result<Accepted, Error> {
         SELECT r.room,?,r.agent,'','Queued' FROM runs r JOIN agents a ON a.room=r.room AND a.id=r.agent
         WHERE r.room=? AND r.output=? AND a.enabled=1
         AND EXISTS(SELECT 1 FROM run_inputs i WHERE i.room=r.room AND i.output=r.output AND i.sequence=r.trigger_sequence)
-        AND NOT EXISTS(SELECT 1 FROM runs s WHERE s.room=r.room AND s.predecessor=r.output)
-        AND (SELECT count(*) FROM runs WHERE status='queued')<16")
+        AND NOT EXISTS(SELECT 1 FROM runs s WHERE s.room=r.room AND s.predecessor=r.output)")
         .bind(accepted.sequence).bind(job.room).bind(job.output).execute(&mut *db).await?;
     if added.rows_affected() != 1 {
         return Err(Error::Agent);

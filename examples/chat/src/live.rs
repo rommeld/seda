@@ -43,7 +43,8 @@ pub fn register(
     limits: LiveLimits,
     shutdown: tokio::sync::watch::Receiver<bool>,
 ) {
-    builder.writer_live(
+    let head = rooms.clone();
+    builder.writer_live_with_head(
         &LIVE,
         limits,
         move |req, LiveParams { room }, writer| {
@@ -56,13 +57,28 @@ pub fn register(
                 }
             }
         },
-        |_| {
-            let mut metadata = Response::new(());
-            metadata.headers_mut().insert(
-                header::CONTENT_TYPE,
-                HeaderValue::from_static("text/event-stream"),
-            );
-            metadata
+        move |req, LiveParams { room }| {
+            let rooms = head.clone();
+            async move {
+                let mut metadata = Response::new(());
+                let status = match rooms.sessions.require(req.headers()) {
+                    Ok(session) => match rooms.repository.authorize(room, session.human).await {
+                        Ok(()) => StatusCode::OK,
+                        Err(Error::Denied) => StatusCode::NO_CONTENT,
+                        Err(_) => StatusCode::INTERNAL_SERVER_ERROR,
+                    },
+                    Err(_) => StatusCode::NO_CONTENT,
+                };
+                if status != StatusCode::OK {
+                    *metadata.status_mut() = status;
+                    return metadata;
+                }
+                metadata.headers_mut().insert(
+                    header::CONTENT_TYPE,
+                    HeaderValue::from_static("text/event-stream"),
+                );
+                metadata
+            }
         },
     );
 }

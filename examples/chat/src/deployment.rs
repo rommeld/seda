@@ -15,6 +15,22 @@ pub struct Proxy {
 }
 
 impl Config {
+    pub fn number(
+        name: &str,
+        default: i64,
+        range: std::ops::RangeInclusive<i64>,
+    ) -> anyhow::Result<i64> {
+        let n = match std::env::var(name) {
+            Err(std::env::VarError::NotPresent) => default,
+            Ok(value) => value
+                .parse()
+                .map_err(|_| anyhow::anyhow!("invalid {name}"))?,
+            Err(_) => anyhow::bail!("invalid {name}"),
+        };
+        anyhow::ensure!(range.contains(&n), "invalid {name}");
+        Ok(n)
+    }
+
     pub fn load() -> anyhow::Result<Self> {
         let proxy = match (
             std::env::var("SEDA_CHAT_ORIGIN"),
@@ -45,6 +61,13 @@ impl Config {
                 dir.is_absolute() && dir.is_dir(),
                 "expected absolute private directory"
             );
+            let assets = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("assets")
+                .canonicalize()?;
+            anyhow::ensure!(
+                !dir.canonicalize()?.starts_with(assets),
+                "private files cannot use public assets"
+            );
         }
         Ok(Self { proxy, root })
     }
@@ -53,6 +76,20 @@ impl Config {
 route!(LIVE, GET, "/health/live", {});
 route!(READY, GET, "/health/ready", {});
 route!(SIGN_IN, POST, "/rooms/session", {});
+
+fn principal(headers: &http::HeaderMap) -> Option<i64> {
+    let mut values = headers.get_all("x-chat-principal").iter();
+    let first = values.next()?;
+    if values.next().is_some() {
+        return None;
+    }
+    match first.as_bytes() {
+        b"Alice" => Some(1),
+        b"Bob" => Some(2),
+        b"Eve" => Some(3),
+        _ => None,
+    }
+}
 
 pub fn register(
     builder: &mut AppBuilder,
@@ -111,12 +148,7 @@ pub fn register(
     if proxy.is_some() {
         let sessions = rooms.sessions.clone();
         builder.route(&SIGN_IN, move |req, _| {
-            let user = match req.headers().get("x-chat-principal").map(|v| v.as_bytes()) {
-                Some(b"Alice") => Some(1),
-                Some(b"Bob") => Some(2),
-                Some(b"Eve") => Some(3),
-                _ => None,
-            };
+            let user = principal(req.headers());
             let response = if let Some(human) = user {
                 Response::builder()
                     .status(303)
@@ -135,6 +167,7 @@ pub fn register(
             }
         });
     }
+    let sessions = rooms.sessions.clone();
     builder.scope(Prefix::new("/rooms")?, move |req, next| {
         let headers = req.headers();
         let unique = |name: &'static str, expected: &str| {
@@ -143,6 +176,11 @@ pub fn register(
         };
         let forbidden = proxy.as_ref().is_some_and(|p| {
             !unique("x-chat-key", &p.secret)
+                || principal(headers).is_none()
+                || (req.uri().path() != "/rooms/session"
+                    && sessions
+                        .require(headers)
+                        .is_ok_and(|s| Some(s.human) != principal(headers)))
                 || (req.method() == http::Method::POST && !unique("origin", &p.origin))
         });
         let draining = *shutdown.borrow();

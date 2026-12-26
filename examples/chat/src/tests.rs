@@ -664,6 +664,9 @@ async fn live_denial_and_head_never_subscribe_and_revocation_ends_the_stream() {
     assert_eq!(head.headers["content-type"], "text/event-stream");
     assert!(head.body.is_empty());
     for cookie in [&eve, ""] {
+        let head = read(server.request_with("HEAD", LIVE, cookie, None, "").await).await;
+        assert_eq!(head.status, 204);
+        assert!(!head.headers.contains_key("content-type"));
         let denied = server.exchange(LIVE, cookie, None).await;
         assert_eq!(denied.status, 204);
         assert!(denied.body.is_empty());

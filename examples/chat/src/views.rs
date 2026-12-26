@@ -52,7 +52,11 @@ pub fn list(links: &[(i64, String)]) -> Html {
         "Rooms",
         Html::from_maud(html! {
             h1 { "Rooms" }
-            ul { @for (id, href) in links { li { a href=(href) { "Room " (id) } } } }
+            @if links.is_empty() {
+                p { "You aren't a member of any rooms yet." }
+            } @else {
+                ul { @for (id, href) in links { li { a href=(href) { "Room " (id) } } } }
+            }
         }),
     )
 }
@@ -80,13 +84,16 @@ pub fn room(
                 (timeline(room,&draft.csrf))
                 (composer(action, draft, error))
                 @if let Some(files) = &draft.files {
+                    div id="attachments" {
                     form method="post" enctype="multipart/form-data" action=(format!("/rooms/{}/files",room.id)) {
                         input type="hidden" name="csrf" value=(&draft.csrf);
+                        input type="hidden" name="submission_key" value=(crate::session::token());
                         input type="file" name="file" required;
                         button type="submit" { "Upload attachment" }
                     }
                     @for id in files {
                         a href=(format!("/rooms/{}/files/{id}",room.id)) { "Attachment " (id) }
+                    }
                     }
                 }
                 @if let Some(id) = request_id { small id="request-id" { (id) } }

@@ -27,6 +27,8 @@ action({ name: 'chatLive', apply(ctx) {
         button.hidden = true
         active?.abort()
         el.querySelector('#timeline').replaceChildren()
+        el.querySelector('#attachments')?.remove()
+        announcements.replaceChildren()
     }
     const update = ({ detail }) => {
         if (detail.el !== el) return

@@ -5,6 +5,7 @@ import json
 import os
 import re
 import secrets
+import shutil
 import sqlite3
 import ssl
 import subprocess
@@ -175,11 +176,13 @@ def dashboard(log, trials):
     assert not any(
         summary["pool"][k] for k in ["streams", "producers", "frames", "bytes"]
     )
-    assert len(trials) == 3
-    baseline, delayed, recovered = trials
+    assert len(trials) == 9
+    assert summary["metrics"]["chat.update.propagation.duration"]["max"] < 0.3
     for i, label in enumerate(["socket", "visible"]):
-        threshold = baseline[i] + 0.3
-        assert delayed[i] > threshold > recovered[i], f"inconclusive {label} delay"
+        threshold = max(t[i] for t in trials[:3]) + 0.3
+        assert (
+            min(t[i] for t in trials[3:6]) > threshold > max(t[i] for t in trials[6:])
+        ), f"inconclusive {label} delay"
         print(label, "delay alert fired and cleared")
 
 
@@ -210,7 +213,10 @@ def exercise(root, proxy, origin, browser, trials):
     assert alice.request.get(origin + "/health/live?version=bad").status == 400
     assert alice.request.post(origin + "/health/live").status == 405
     assert alice.request.get(origin + "/health/ready").json() == {"ready": True}
+    assert eve.goto(origin + "/rooms").status == 200
+    expect(eve.get_by_text("You aren't a member of any rooms yet.")).to_be_visible()
     assert eve.goto(room).status == 404
+    assert eve.request.head(room + "/live").status == 204
     assert eve.goto(origin + "/login").status == 404
     assert alice.goto(room).headers["cache-control"] == "no-store"
     form = {
@@ -231,6 +237,7 @@ def exercise(root, proxy, origin, browser, trials):
             == 403
         )
     bob.goto(room)
+    bob.locator("textarea").fill("unsent draft")
     for page in [alice, bob]:
         expect(page.locator("#connection")).to_have_text("Current")
     assets = set(re.findall(r'/assets/[^"\s]+\.js', alice.content()))
@@ -276,7 +283,7 @@ def exercise(root, proxy, origin, browser, trials):
         wait_event(b"chatCurrent")
         wait_event(b"keepalive")
         with ThreadPoolExecutor(1) as pool:
-            for delay in [0, 0.6, 0]:
+            for delay in [0] * 3 + [0.6] * 3 + [0] * 3:
                 proxy.delay = delay
                 marker = secrets.token_hex(8)
                 receipt = pool.submit(wait_event, marker.encode())
@@ -285,6 +292,8 @@ def exercise(root, proxy, origin, browser, trials):
                 alice.locator("textarea").evaluate("el => el.form.requestSubmit()")
                 expect(bob.get_by_text(marker)).to_be_visible()
                 elapsed = time.monotonic() - start
+                expect(bob.locator("textarea")).to_have_value("unsent draft")
+                expect(alice.locator("textarea")).to_have_value("")
                 trials.append((receipt.result() - start, elapsed))
                 print("socket and visible seconds", trials[-1], "delay", delay)
                 if delay:
@@ -293,7 +302,10 @@ def exercise(root, proxy, origin, browser, trials):
     alice.locator("input[name=agent_id]").first.check()
     alice.locator("textarea").fill("fixture")
     alice.locator("textarea").evaluate("el => el.form.requestSubmit()")
-    expect(bob.get_by_text("Complete", exact=True).first).to_be_visible()
+    expect(
+        bob.locator("#timeline li").filter(has_text="reply to").locator("span")
+    ).to_have_text("Complete")
+    key = alice.locator("form[enctype] input[name=submission_key]").input_value()
     alice.locator("input[type=file]").set_input_files(
         dict(name="sample", mimeType="text/plain", buffer=b"sample")
     )
@@ -301,17 +313,42 @@ def exercise(root, proxy, origin, browser, trials):
     link = alice.locator('a[href*="/files/"]')
     expect(link).to_be_visible()
     url = origin + link.get_attribute("href")
-    assert bob.request.get(url).body() == b"sample"
+    download = bob.request.get(url)
+    assert (
+        download.body() == b"sample"
+        and download.headers["content-disposition"] == "attachment"
+    )
+    assert "no-store" in download.headers["cache-control"]
+    assert bob.request.get(url.replace("/42/", "/43/")).status == 404
     assert bob.request.head(url).status == 200
     assert bob.request.get(url, headers={"Range": "bytes=1-2"}).body() == b"am"
     assert bob.request.get(url, headers={"Range": "bytes=100-"}).status == 416
     assert eve.request.get(url).status == 404
     csrf = alice.locator("form[enctype] input[name=csrf]").input_value()
+    for data, status in [(b"sample", 303), (b"different", 409)]:
+        response = alice.request.post(
+            room + "/files",
+            headers={"Origin": origin},
+            max_redirects=0,
+            multipart={
+                "csrf": csrf,
+                "submission_key": key,
+                "file": dict(name="sample", mimeType="text/plain", buffer=data),
+            },
+        )
+        assert response.status == status
+    assert (
+        alice.request.post(
+            room + "/files", headers={"Origin": origin}, data="bad"
+        ).status
+        == 415
+    )
     oversized = alice.request.post(
         room + "/files",
         headers={"Origin": origin},
         multipart={
             "csrf": csrf,
+            "submission_key": secrets.token_hex(16),
             "file": dict(name="large", mimeType="text/plain", buffer=b"x" * 1048577),
         },
     )
@@ -322,6 +359,10 @@ def exercise(root, proxy, origin, browser, trials):
     with closing(sqlite3.connect(root / "chat.db")) as db:
         with db:
             db.execute("DELETE FROM members WHERE human=2 AND room=42")
+        revoked = time.monotonic()
+        assert bob.request.get(origin + "/rooms/43").status == 200
+        assert bob.request.head(room + "/live").status == 204
+        assert bob.request.get(room + "/live").status == 204
         for request in [bob.request, eve.request]:
             assert (
                 request.head(url).status
@@ -332,6 +373,8 @@ def exercise(root, proxy, origin, browser, trials):
             expect(page.locator("#connection")).to_have_text(
                 "Access lost", timeout=20000
             )
+        print("revocation seconds", round(time.monotonic() - revoked, 3))
+        expect(other.locator("#attachments")).to_have_count(0)
         alice.locator("textarea").fill("after-revocation")
         alice.locator("textarea").evaluate("el => el.form.requestSubmit()")
         expect(alice.get_by_text("after-revocation", exact=True)).to_be_visible()
@@ -340,6 +383,7 @@ def exercise(root, proxy, origin, browser, trials):
         with closing(sqlite3.connect(root / "backup.db")) as backup:
             db.backup(backup)
             assert backup.execute("PRAGMA integrity_check").fetchone() == ("ok",)
+            shutil.copytree(root / "files", root / "backup-files")
     print("private files, revocation fallback and SQLite backup passed")
 
 
@@ -399,15 +443,30 @@ def run(root):
         # Never run two workers against the same state. Restore to a new path
         # so a stale WAL cannot be combined with the backup.
         restored = root / "restored.db"
+        recovery = time.monotonic()
+        shutil.copytree(root / "backup-files", root / "restored-files")
         with (
             closing(sqlite3.connect(root / "backup.db")) as saved,
             closing(sqlite3.connect(restored)) as dest,
         ):
             saved.backup(dest)
-            before = saved.execute(
-                "SELECT * FROM messages ORDER BY room,sequence"
-            ).fetchall()
-        env.update(SEDA_CHAT_DB=str(restored), SEDA_TELEMETRY="disabled")
+            tables = (
+                "members",
+                "messages",
+                "runs",
+                "run_inputs",
+                "receipts",
+                "attachments",
+            )
+            before = {
+                table: saved.execute(f"SELECT * FROM {table} ORDER BY rowid").fetchall()
+                for table in tables
+            }
+        env.update(
+            SEDA_CHAT_DB=str(restored),
+            SEDA_CHAT_FILES=str(root / "restored-files"),
+            SEDA_TELEMETRY="disabled",
+        )
         with subprocess.Popen(
             ["target/release/seda-chat"], env=env, stdout=subprocess.PIPE, text=True
         ) as replacement:
@@ -417,13 +476,21 @@ def run(root):
                     check.request("GET", "/health/ready")
                     assert check.getresponse().status == 200
                 with closing(sqlite3.connect(restored)) as db:
+                    for table, rows in before.items():
+                        assert (
+                            rows
+                            == db.execute(
+                                f"SELECT * FROM {table} ORDER BY rowid"
+                            ).fetchall()
+                        ), table
+                    ids = {row[0] for row in db.execute("SELECT id FROM attachments")}
+                    assert ids == {p.name for p in (root / "restored-files").iterdir()}
                     assert (
-                        before
-                        == db.execute(
-                            "SELECT * FROM messages ORDER BY room,sequence"
-                        ).fetchall()
+                        len(ids) == 1
+                        and (root / "restored-files" / ids.pop()).read_bytes()
+                        == b"sample"
                     )
-                print("restored transcript unchanged")
+                print("isolated restore seconds", round(time.monotonic() - recovery, 3))
             finally:
                 replacement.terminate()
                 try:

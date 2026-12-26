@@ -215,6 +215,23 @@ impl<B: Send + 'static> AppBuilder<B> {
     where
         F: Future<Output = Result<(), WriteError>> + Send + 'static,
     {
+        self.writer_live_with_head(route, limits, subscribe, move |_, params| {
+            std::future::ready(metadata(params))
+        })
+    }
+
+    #[track_caller]
+    pub fn writer_live_with_head<P: Send + 'static, F, H>(
+        &mut self,
+        route: &Route<P>,
+        limits: LiveLimits,
+        subscribe: impl Fn(Request<B>, P, Writer) -> F + Send + Sync + 'static,
+        head: impl Fn(Request<B>, P) -> H + Send + Sync + 'static,
+    ) -> &mut Endpoint<B>
+    where
+        F: Future<Output = Result<(), WriteError>> + Send + 'static,
+        H: Future<Output = Response<()>> + Send + 'static,
+    {
         let supervisor = self.supervisor.clone();
         let subscribe = Arc::new(subscribe);
         let endpoint =
@@ -226,7 +243,15 @@ impl<B: Send + 'static> AppBuilder<B> {
                     move |writer| subscribe(req, params, writer),
                 ))
             });
-        Self::with_metadata(route, endpoint, metadata)
+        let decode = route.codec.decode;
+        endpoint.metadata = Some(Box::new(move |req, values, _| {
+            let Some(params) = decode(&values) else {
+                return Box::pin(std::future::ready(error(StatusCode::BAD_REQUEST)));
+            };
+            let reply = head(req, params);
+            Box::pin(async move { reply.await.map(|()| ResponseBody::default()) })
+        }));
+        endpoint
     }
 
     /// Registers a subscription without ever opening the stream for a HEAD request.

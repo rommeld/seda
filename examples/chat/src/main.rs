@@ -40,25 +40,40 @@ async fn main() -> Result<()> {
     let path = std::env::var_os("SEDA_CHAT_DB")
         .map(PathBuf::from)
         .unwrap_or_else(|| "chat.sqlite".into());
-    let port = std::env::var("SEDA_CHAT_PORT")
-        .ok()
-        .map(|s| s.parse::<u16>())
-        .transpose()
-        .context("invalid SEDA_CHAT_PORT")?
-        .unwrap_or(8080);
-    let repository = Repository::open(&path).await?;
+    let port = deployment::Config::number("SEDA_CHAT_PORT", 8080, 0..=65535)? as u16;
+    let budget = std::time::Duration::from_secs(deployment::Config::number(
+        "SEDA_CHAT_DRAIN_SECONDS",
+        30,
+        6..=300,
+    )? as u64);
+    let budgets = repository::Budgets {
+        user: deployment::Config::number("SEDA_CHAT_USER_QUEUE", 16, 1..=16)?,
+        room: deployment::Config::number("SEDA_CHAT_ROOM_QUEUE", 16, 1..=16)?,
+        provider: deployment::Config::number("SEDA_CHAT_PROVIDER_QUEUE", 16, 1..=16)?,
+    };
+    let provider = provider::Provider::configured()?;
+    let mut repository = Repository::open(&path).await?;
+    repository.budgets = budgets;
+    #[cfg(feature = "browser-tests")]
+    let repository = match &provider {
+        provider::Provider::Fake(fake) if fake.gated => Repository {
+            fake: fake.clone(),
+            ..repository
+        },
+        _ => repository,
+    };
     let limits = seda::LiveLimits::default();
-    let provider = provider::Provider::configured(&repository)?;
     let (stop, shutdown) = tokio::sync::watch::channel(false);
     let app = configured_chat(repository.clone(), limits.clone(), config, shutdown.clone())?;
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await?;
     let address = listener.local_addr()?;
     let telemetry = telemetry::start(limits, repository.changes.clone())?;
+    tracing::info!(target:"seda.metrics",metric="chat.startup.duration",value=started.elapsed().as_secs_f64());
     repository.recover().await?;
     let pool = repository.pool.clone();
-    let mut task = tokio::spawn(worker::run(repository, provider, shutdown));
-    tokio::task::yield_now().await;
-    anyhow::ensure!(!task.is_finished(), "worker startup failed");
+    let (ready, started_worker) = tokio::sync::oneshot::channel();
+    let mut task = tokio::spawn(worker::start(repository, provider, shutdown, Some(ready)));
+    started_worker.await.context("worker startup failed")?;
     tracing::info!(target:"seda.metrics",metric="chat.ready.duration",value=started.elapsed().as_secs_f64());
     #[cfg(debug_assertions)]
     eprintln!("Local login: http://{address}/login");
@@ -77,7 +92,7 @@ async fn main() -> Result<()> {
     }
     let unexpected = worker_result.is_some();
     let start = tokio::time::Instant::now();
-    let deadline = start + std::time::Duration::from_secs(30);
+    let deadline = start + budget;
     stop.send_replace(true);
     let drained = tokio::time::timeout_at(deadline - std::time::Duration::from_secs(5), async {
         if server_result.is_none() {
@@ -195,7 +210,9 @@ fn configured_chat(
         development(&mut builder, rooms.sessions.clone());
     }
     #[cfg(all(feature = "browser-tests", debug_assertions))]
-    browser::routes(&mut builder, rooms.repository.fake.clone());
+    if config.proxy.is_none() {
+        browser::routes(&mut builder, rooms.repository.fake.clone());
+    }
     deployment::register(&mut builder, &rooms, config.proxy, shutdown.clone())?;
     let uploads = config.root.is_some();
     if let Some(root) = config.root {
@@ -270,7 +287,7 @@ fn configured_chat(
     });
     builder
         .writer_route(&SEND, move |req, params, writer| {
-            rooms.clone().send(req, params, writer)
+            rooms.clone().send(req, params, writer, uploads)
         })
         .middleware(|mut req, next| async move {
             if let Some(id) = req.extensions().get::<request_id::Id>().cloned() {
@@ -334,8 +351,10 @@ impl Rooms {
         req: Request<hyper::body::Incoming>,
         params: SendParams,
         writer: Writer,
+        uploads: bool,
     ) -> Result<(), WriteError> {
-        let session = self.sessions.require(req.headers())?;
+        let headers = req.headers().clone();
+        let session = self.sessions.require(&headers)?;
         let datastar = req
             .headers()
             .get("datastar-request")
@@ -347,6 +366,7 @@ impl Rooms {
             .get::<request_id::RoomId>()
             .map(|id| id.0.clone());
         let mut draft: Draft = input::form(req, input::FormLimits::default()).await?;
+        self.sessions.require(&headers)?;
         if draft.csrf != session.csrf {
             return Err(WriteError::Public(StatusCode::FORBIDDEN));
         }
@@ -378,6 +398,9 @@ impl Rooms {
                         .await;
                 }
                 let timeline = self.repository.room(room, session.human).await?;
+                if uploads {
+                    draft.files = Some(files::list(&self, room, session.human).await?);
+                }
                 let html = views::room(
                     &timeline,
                     &action,

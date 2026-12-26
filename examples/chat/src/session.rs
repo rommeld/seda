@@ -22,6 +22,13 @@ pub struct Session {
 pub struct Sessions(Arc<Mutex<HashMap<String, Session>>>);
 
 fn cookie(headers: &HeaderMap) -> Option<&str> {
+    if headers
+        .get_all(header::COOKIE)
+        .iter()
+        .any(|v| v.to_str().is_err())
+    {
+        return None;
+    }
     let mut ids = headers
         .get_all(header::COOKIE)
         .iter()
