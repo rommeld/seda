@@ -1,0 +1,18 @@
+name: Board browser tests
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  board:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v7
+      - run: cargo test --locked -p seda-board -p seda-web
+      - run: cargo test --locked -p seda-board -- --ignored
+      - run: uv run --no-project --with playwright playwright install --with-deps chromium
+      - run: uv run --no-project --with playwright python examples/board/verify.py --standalone "$(mktemp -d)"

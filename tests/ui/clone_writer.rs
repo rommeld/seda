@@ -1,4 +1,4 @@
-use seda_writer::Writer;
+use seda::Writer;
 
 fn duplicate(writer: Writer) {
     let _ = writer.clone();

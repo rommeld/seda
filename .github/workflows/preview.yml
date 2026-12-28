@@ -23,6 +23,6 @@ jobs:
       - run: python3 release/stage.py "$RUNNER_TEMP/first"
       - run: python3 release/stage.py "$RUNNER_TEMP/second"
       - run: cmp "$RUNNER_TEMP/first/report.json" "$RUNNER_TEMP/second/report.json"
-      - run: uv run --no-project --python 3.13 --with pytest-playwright playwright install --with-deps chromium
-      - run: uv run --no-project --python 3.13 --with pytest-playwright --with opentelemetry-proto==1.38.0 python release/consume.py "$RUNNER_TEMP/first"
+      - run: uv run --no-project --python 3.13 --with playwright playwright install --with-deps chromium
+      - run: uv run --no-project --python 3.13 --with playwright python release/consume.py "$RUNNER_TEMP/first"
       - run: test -z "$(git status --porcelain)"

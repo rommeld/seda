@@ -15,9 +15,9 @@ from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-VERSION = "0.1.0"
-PUBLIC = {"seda-path", "seda-writer", "seda-macros", "seda-web"}
-PRIVATE = {"seda-board", "seda-chat", "seda-bench"}
+VERSION = "0.1.1"
+PUBLIC = {"seda-macros", "seda-web"}
+PRIVATE = {"seda-board"}
 CRATES = "https://github.com/rust-lang/crates.io-index"
 URL = "http://127.0.0.1:39137/"
 INDEX = "sparse+" + URL

@@ -1,5 +1,5 @@
+use crate::path::{PathError, Pattern, encode};
 use http::Method;
-use seda_path::{PathError, Pattern, encode};
 
 /// Both functions use capture order, with a final catch-all joined by `/`.
 pub struct Codec<P> {

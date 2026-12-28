@@ -1,4 +1,4 @@
-use seda_writer::{Html, WriteError, Writer};
+use seda::{Html, WriteError, Writer};
 
 async fn reply(writer: Writer) -> Result<(), WriteError> {
     let _stream = writer.start_sse().await?;

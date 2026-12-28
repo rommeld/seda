@@ -12,7 +12,7 @@ mkdir src
 cat > Cargo.toml <<EOF
 [package]
 name = "first-board"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 
 [dependencies]
@@ -44,13 +44,13 @@ In another terminal run `curl -i http://127.0.0.1:8081/board`. Expect `200 OK`, 
 Use the [consumer manifest](Cargo.toml) for the additional dependencies. Keep the absolute path to Seda. The workspace version uses `../..` instead. No workspace feature or private crate is required.
 
 1. Give each application an `Arc<Mutex<State>>` with a revision and a list of completion flags. Give it a separate `seda::relay::Relay::<u64>::new(std::mem::size_of_val)`. Do not hold the state lock across a write.
-2. Declare `route!(SET, POST, "/board/tasks/{task}", {task:u32});`. Generate `let action = SET.action(&SetParams { task: 1 })?;` before rendering. For a newtype implement `FromStr` and `Display` instead of exposing matcher internals.
+2. Declare `route!(SET, POST, "/board/tasks/{task}", SetParams {task:u32});`. Generate `let action = SET.action(&SetParams { task: 1 })?;` before rendering. For a newtype implement `FromStr` and `Display` instead of exposing matcher internals.
 3. Use `seda::Html::from_maud(maud::html! { form method=(action.method.as_str()) action=(action.url) { label { input type="checkbox" name="done" value="true" checked[done]; (label) } button { "Save" } } })`. Render the rows and completed count inside one `section id="tasks"`. Share the fragment between page and stream.
 4. Register `routes.writer_route(&SET, move |request, SetParams { task }, writer| ...)`. Clone the shared handles before entering `async move`. Decode `let change: Change = seda::input::form(request, Default::default()).await?;` with `#[derive(serde::Deserialize)] #[serde(deny_unknown_fields)] struct Change { done: Option<String> }`. Accept `true`, `false` or an absent unchecked value. Reject invalid fields before mutation. Change the revision only when the desired value differs, then publish the revision on `tasks`. Return `writer.see_other(http::HeaderValue::from_static("/board")).await` or 204 for enhanced requests.
 5. Add `routes.scope(seda::Prefix::new("/board")?, |req, next| async move { let mut res = next.run(req).await; res.headers_mut().insert("cache-control", http::HeaderValue::from_static("no-store")); res });`. Check the header on `/board/missing` but not `/boardwalk`.
 6. Declare `route!(LIVE, GET, "/board/live", {});`. Register `routes.writer_live(&LIVE, seda::LiveLimits::default(), subscribe, |_| http::Response::new(()))`. In the subscription closure call `let mut sub = relay.subscribe(&["tasks"], seda::relay::Limits { policy: seda::relay::Policy::DropOldest, items: 1, bytes: 64 }).expect("fixed topic");` before taking the snapshot. Open `let mut stream = writer.start_sse().await?;`. For a single-line `seda::Html` fragment, send `stream.encoded_event(&format!("event: datastar-patch-elements\ndata: elements {}\n\n", fragment.as_str())).await?;`. Await `sub.recv().await` and repeat from current state on both delivery and gap. Skip revisions already sent.
 7. Copy the pinned module and license into `public` as below. Serve the module as JavaScript. Put `data-init="@get('/board/live')"` on a parent outside `#tasks` and load the module with `type="module"`. Keep Save for native forms. For enhanced changes POST the desired value using `URLSearchParams`, set `Datastar-Request: true` and restore the previous state on rejection.
-8. For local telemetry add `tracing_subscriber::fmt().with_writer(std::io::stderr).init()` once in `main` before serving. Repeat without that call. See the [integration contracts](../../docs/decisions/board.md).
+8. For local telemetry add `tracing_subscriber::fmt().with_writer(std::io::stderr).init()` once in `main` before serving. Repeat without that call.
 
 ## Run the reference consumer
 
@@ -58,7 +58,7 @@ From the repository root, copy only the public module and its license. Keep secr
 
 ```sh
 mkdir -p examples/board/public
-cp examples/chat/assets/datastar-1.0.5.js examples/chat/assets/Datastar-LICENSE.md examples/board/public/
+cp examples/board/assets/datastar-1.0.5.js examples/board/assets/Datastar-LICENSE.md examples/board/public/
 cargo run --locked -p seda-board
 ```
 

@@ -7,18 +7,18 @@ A Rust web framework for real-time hypermedia applications.
 This is a staging candidate, not an announcement of registry availability. Use Rust 1.95 or later and edition 2024. The registry package is `seda-web`. Import it as `seda`. After publication, create a binary with `cargo new first-page` and add these entries under `[dependencies]`:
 
 ```toml
-seda = { package = "seda-web", version = "=0.1.0" }
+seda = { package = "seda-web", version = "=0.1.1" }
 http = "1"
 tokio = { version = "1", features = ["macros", "rt", "net", "signal"] }
 ```
 
-Before publication, replace `version = "=0.1.0"` with `path = "/absolute/path/to/seda"` in a checkout of this revision. Replace `src/main.rs` with:
+Before publication, replace `version = "=0.1.1"` with `path = "/absolute/path/to/seda"` in a checkout of this revision. Replace `src/main.rs` with:
 
 ```no_run
 use seda::{AppBuilder, Html, Prefix, route};
 
 route!(PAGE, GET, "/desk", {});
-route!(SHOW, GET, "/desk/{item}", { item: u32 });
+route!(SHOW, GET, "/desk/{item}", ShowParams { item: u32 });
 route!(LIVE, GET, "/desk/live", {});
 
 #[tokio::main(flavor = "current_thread")]
@@ -54,12 +54,3 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 ```
 
 Run `cargo run` and open `http://127.0.0.1:8082/desk`. The event changes **Waiting** to **Connected**. Select **Open item** to see **Item 7**. Stop with Ctrl+C. Only pass trusted markup to `Html::trusted_markup`. Use `Html::text` or Maud interpolation for user input.
-
-## Run the private examples
-
-Use the matching [source checkout](https://github.com/rommeld/seda) and its nightly toolchain. After tagging, check out `v0.1.0`. The examples are not part of the registry archives.
-
-* [Shared task board](https://github.com/rommeld/seda/blob/main/examples/board/README.md): copy the pinned module and license as documented, then run `cargo run --locked -p seda-board`. Open `http://127.0.0.1:8081/board` in two tabs. The second tab follows checkbox changes. A gap triggers a fresh snapshot. Restart loses all tasks and edits. Relay is process-local. Multiple servers need shared state and cross-process notifications.
-* [Chat](https://github.com/rommeld/seda/blob/main/examples/chat/verification.md): run `SEDA_CHAT_DB="$(mktemp -d)/chat.db" SEDA_CHAT_PROVIDER=fake cargo run --locked -p seda-chat`. Open `http://127.0.0.1:8080/login` in two profiles as Alice and Bob. Send a message in room 42 with Planner selected. The local fake needs no key. Keep debug login on loopback. SQLite retains messages until you delete the disposable directory. Restart clears sessions. Opting into `SEDA_CHAT_PROVIDER=ollama` sends instructions, recent completed messages, names and the new message to a local model. Obtain consent first.
-
-Seda never installs a subscriber. Board uses `BOARD_TRACE=local`. Chat defaults to disabled. Set `SEDA_TELEMETRY=local` for a summary or build chat with `--features otlp` and set `SEDA_TELEMETRY=otlp` plus a trusted collector endpoint. If enqueue is fast but updates appear late, compare complete SSE events directly and through the proxy. Check buffering and compression before measuring browser rendering. See the [signal catalog](https://github.com/rommeld/seda/blob/main/docs/decisions/telemetry.md).
