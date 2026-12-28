@@ -8,8 +8,8 @@ error[E0382]: use of moved value: `writer`
 5 |     writer.html(Html::text("second")).await
   |     ^^^^^^ value used here after move
   |
-note: `seda_writer::Writer::start_sse` takes ownership of the receiver `self`, which moves `writer`
- --> crates/seda-writer/src/lib.rs
+note: `seda::Writer::start_sse` takes ownership of the receiver `self`, which moves `writer`
+ --> src/writer/mod.rs
   |
   | impl Writer {
 ...

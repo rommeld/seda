@@ -9,6 +9,16 @@ route!(HEAD, HEAD, "/rooms/{room}", { room: u64 });
 route!(NEW, GET, "/rooms/new", {});
 route!(OTHER, GET, "/{section}/{item}", { section: String, item: String });
 
+mod nested {
+    seda::route!(pub(crate) SHOW_ITEM, GET, "/items/{id}", { id: u32 },);
+}
+
+#[test]
+fn generated_params_follow_route_name_and_visibility() {
+    let item = nested::ShowItemParams { id: 7 };
+    assert_eq!(nested::SHOW_ITEM.href(&item).unwrap(), "/items/7");
+}
+
 async fn show(_: Request<()>, params: ShowParams) -> Response<String> {
     Response::builder()
         .header("etag", "\"42\"")

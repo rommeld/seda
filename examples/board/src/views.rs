@@ -1,5 +1,5 @@
 use crate::{
-    LIVE, LiveParams, SET, SetParams,
+    LIVE, SET, SetParams,
     model::{LABELS, Snapshot, TaskId},
 };
 use maud::{DOCTYPE, html};
@@ -23,7 +23,7 @@ fn tasks(state: &Snapshot) -> Html {
 }
 
 pub fn page(state: &Snapshot) -> Html {
-    let url = LIVE.href(&LiveParams {}).expect("live route");
+    let url = LIVE.href(&()).expect("live route");
     Html::from_maud(html! {
         (DOCTYPE) html lang="en" {
             head {meta charset="utf-8";meta name="viewport" content="width=device-width, initial-scale=1";title {"Seda · Task board"}

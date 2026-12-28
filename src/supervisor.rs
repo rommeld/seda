@@ -7,13 +7,13 @@ use std::{
     time::Duration,
 };
 
-use http::{Response, StatusCode};
-use http_body_util::BodyExt;
-use hyper::body::{Bytes, Frame};
-use seda_writer::{
+use crate::writer::{
     Body, Commit, Events, HandoffError, IncompleteStream, LiveLimits, ResponseSeal, WriteError,
     Writer, short_exchange, supervised,
 };
+use http::{Response, StatusCode};
+use http_body_util::BodyExt;
+use hyper::body::{Bytes, Frame};
 use tokio::{sync::oneshot, task::JoinSet, time::timeout};
 
 use crate::ResponseBody;

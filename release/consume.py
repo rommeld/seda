@@ -98,59 +98,18 @@ def first(out, report, toolchain):
 def examples(out, report):
     root = out / "apps"
     shutil.copytree(out / "source/examples", root / "examples")
-    shutil.copytree(out / "source/benchmarks", root / "benchmarks")
-    workspace = (
-        (out / "source/Cargo.toml")
-        .read_text()
-        .split("[workspace.lints.clippy]")[1]
-        .split("[package]")[0]
+    path = root / "examples/board/Cargo.toml"
+    text = path.read_text().replace(
+        'path = "../.."', f'version = "={VERSION}", registry = "stage"'
     )
+    require("path =" not in text, "path dependency")
+    path.write_text(text)
     (root / "Cargo.toml").write_text(
-        '[workspace]\nresolver="3"\nmembers=["examples/board","examples/chat"]\n[workspace.lints.clippy]'
-        + workspace
+        '[workspace]\nresolver="3"\nmembers=["examples/board"]\n'
     )
-    for app in ("board", "chat"):
-        path = root / "examples" / app / "Cargo.toml"
-        text = (
-            path.read_text()
-            .replace('path = "../.."', f'version = "={VERSION}", registry = "stage"')
-            .replace(
-                'path = "../../crates/seda-writer"',
-                f'version = "={VERSION}", registry = "stage"',
-            )
-        )
-        require("path =" not in text, "path dependency")
-        path.write_text(text)
     os.environ["RUSTUP_TOOLCHAIN"] = "nightly"
     build(root, "nightly", report)
-    failure = subprocess.run(
-        ["target/debug/seda-chat"],
-        cwd=root,
-        env=dict(
-            os.environ,
-            SEDA_CHAT_PORT="0",
-            SEDA_CHAT_DB=str(root / "disabled.db"),
-            SEDA_TELEMETRY="otlp",
-        ),
-        capture_output=True,
-        timeout=10,
-    )
-    require(
-        failure.returncode != 0 and b"requires feature otlp" in failure.stderr,
-        "missing OTLP feature diagnostic",
-    )
     subprocess.run([sys.executable, "examples/board/verify.py"], cwd=root, check=True)
-    subprocess.run(
-        [sys.executable, "-m", "pytest", "-q", "tests/test_siblings.py::test_room_42"],
-        cwd=root / "examples/chat",
-        check=True,
-    )
-    run(root, "cargo", "build", "--locked", "-p", "seda-chat", "--features", "otlp")
-    subprocess.run(
-        [sys.executable, "benchmarks/live_signals.py", "target/debug/seda-chat"],
-        cwd=root,
-        check=True,
-    )
 
 
 if __name__ == "__main__":

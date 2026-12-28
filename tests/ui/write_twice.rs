@@ -1,4 +1,4 @@
-use seda_writer::{Html, WriteError, Writer};
+use seda::{Html, WriteError, Writer};
 
 async fn reply(writer: Writer) -> Result<(), WriteError> {
     writer.html(Html::text("first")).await?;

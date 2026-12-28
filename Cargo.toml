@@ -1,9 +1,9 @@
 [workspace]
-members = ["benchmarks", "crates/seda-macros", "crates/seda-path", "crates/seda-writer", "examples/board", "examples/chat"]
+members = ["macros", "examples/board"]
 resolver = "3"
 
 [workspace.package]
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 rust-version = "1.95"
 license = "MIT"
@@ -13,12 +13,6 @@ include = ["/src/**/*.rs", "/LICENSE", "/README.md"]
 
 [workspace.lints.clippy]
 unwrap_used = "deny"
-
-[workspace.dependencies]
-tracing = "0.1"
-maud = "0.28"
-serde = { version = "1", features = ["derive"] }
-thiserror = "2"
 
 [package]
 name = "seda-web"
@@ -38,7 +32,6 @@ name = "seda"
 workspace = true
 
 [dependencies]
-tracing.workspace = true
 cap-fs-ext = "4"
 cap-std = "4"
 futures-core = "0.3"
@@ -47,27 +40,26 @@ http-body-util = "0.1"
 hyper = { version = "1", features = ["http1", "server"] }
 hyper-util = { version = "0.1.22", features = ["service", "tokio", "server-auto"] }
 matchit = "0.9.2"
+maud = "0.28"
 mime = "0.3"
 multra = "3"
 percent-encoding = "2"
-seda-macros = { path = "crates/seda-macros", version = "=0.1.0" }
-seda-path = { path = "crates/seda-path", version = "=0.1.0" }
-seda-writer = { path = "crates/seda-writer", version = "=0.1.0" }
-serde.workspace = true
+seda-macros = { path = "macros", version = "=0.1.1" }
+serde = { version = "1", features = ["derive"] }
 serde_html_form = "0.4"
 serde_json = "1"
 sha2 = "0.11"
 tempfile = "3"
-thiserror.workspace = true
+thiserror = "2"
 tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "rt", "sync", "time"] }
 tokio-util = { version = "0.7", features = ["io"] }
 tower-service = "0.3"
+tracing = "0.1"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
 [dev-dependencies]
-maud.workspace = true
 scraper = { version = "0.29", default-features = false }
 tokio = { version = "1", features = ["io-util", "test-util"] }
 trybuild = "1"

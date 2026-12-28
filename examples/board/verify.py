@@ -19,7 +19,7 @@ def assets(project):
     dest = project / "public"
     dest.mkdir(exist_ok=True)
     for name in ["datastar-1.0.5.js", "Datastar-LICENSE.md"]:
-        shutil.copyfile(ROOT / "examples/chat/assets" / name, dest / name)
+        shutil.copyfile(BOARD / "assets" / name, dest / name)
 
 
 def standalone(project):

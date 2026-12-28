@@ -1,8 +1,8 @@
 use std::{sync::Arc, time::Duration};
 
 use http::{Request, StatusCode};
+use seda::writer::{Body, Coordinator, HandoffError, WriteError, Writer, exchange};
 use seda::{Html, route};
-use seda_writer::{Body, Coordinator, HandoffError, WriteError, Writer, exchange};
 use tokio::{sync::Barrier, time::timeout};
 
 route!(SHOW, GET, "/rooms/{room}", { room: u64 });

@@ -12,7 +12,7 @@ mod views;
 use model::{Board, TaskId};
 
 route!(PAGE, GET, "/board", {});
-route!(SET, POST, "/board/tasks/{task}", {task:TaskId});
+route!(SET, POST, "/board/tasks/{task}", { task: TaskId });
 route!(LIVE, GET, "/board/live", {});
 
 #[derive(serde::Deserialize)]
@@ -55,12 +55,7 @@ fn build(board: Arc<Board>, limits: LiveLimits) -> App {
                 writer.text(StatusCode::NO_CONTENT, String::new()).await
             } else {
                 writer
-                    .see_other(
-                        PAGE.href(&PageParams {})
-                            .expect("page")
-                            .parse()
-                            .expect("location"),
-                    )
+                    .see_other(PAGE.href(&()).expect("page").parse().expect("location"))
                     .await
             }
         }
